@@ -1,0 +1,45 @@
+[package]
+name = "markdown-to-typst"
+version = "0.1.0"
+edition = "2021"
+description = "Convert Markdown documents to Typst markup, with optional in-process PDF compilation"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/alphaelements/handoff-mcp"
+homepage = "https://github.com/alphaelements/handoff-mcp"
+readme = "README.md"
+keywords = ["markdown", "typst", "pdf", "converter"]
+categories = ["text-processing", "command-line-utilities"]
+rust-version = "1.86"
+# Repository tooling that is of no use to crate consumers.
+exclude = [".github", ".gitignore", ".gitlab-ci.yml", "lefthook.yml"]
+
+# Bundles the Typst compiler so PDFs can be compiled in-process. Off by
+# default so everyday builds do not compile the Typst dependency tree.
+[features]
+default = []
+bundled-typst = [
+    "dep:typst-as-lib",
+    "dep:typst",
+    "dep:typst-layout",
+    "dep:typst-pdf",
+    "dep:typst-kit",
+]
+
+[dependencies]
+pulldown-cmark = "0.13"
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+# Embedded Typst compiler (feature `bundled-typst`). The typst-* crates are
+# released in lockstep: keep all of them on the same minor version.
+typst-as-lib = { version = "0.17", optional = true, features = [
+    "typst-kit-fonts",
+    "typst-kit-embed-fonts",
+] }
+typst = { version = "0.15", optional = true }
+typst-layout = { version = "0.15", optional = true }
+typst-pdf = { version = "0.15", optional = true }
+typst-kit = { version = "0.15", optional = true, default-features = false, features = ["scan-fonts", "embedded-fonts"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3.27.0"

@@ -1,0 +1,74 @@
+# GitLab CI for markdown-to-typst. Mirrors .github/workflows/ci.yml.
+# Runner tags are project-specific; adjust `default.tags` to your runner.
+
+default:
+  interruptible: true
+  image: rust:latest
+
+variables:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+stages:
+  - lint
+  - test
+  - publish
+
+.rust-tools:
+  before_script:
+    - rustup component add rustfmt clippy
+
+fmt-check:
+  extends: .rust-tools
+  stage: lint
+  script:
+    - cargo fmt -- --check
+
+clippy:
+  extends: .rust-tools
+  stage: lint
+  script:
+    - cargo clippy --all-targets -- -D warnings
+
+clippy-bundled-typst:
+  extends: .rust-tools
+  stage: lint
+  script:
+    - cargo clippy --all-targets --features bundled-typst -- -D warnings
+
+doc-check:
+  stage: lint
+  variables:
+    RUSTDOCFLAGS: "-D warnings"
+  script:
+    - cargo doc --no-deps
+    - cargo doc --no-deps --features bundled-typst
+
+test:
+  stage: test
+  script:
+    - cargo test
+
+test-bundled-typst:
+  stage: test
+  variables:
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_INCREMENTAL: "0"
+  script:
+    - cargo test --features bundled-typst
+
+test-msrv:
+  stage: test
+  image: rust:1.86
+  script:
+    - cargo test
+
+publish-dry-run:
+  stage: publish
+  script:
+    - cargo publish --dry-run

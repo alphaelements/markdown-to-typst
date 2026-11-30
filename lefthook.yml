@@ -1,0 +1,46 @@
+# Lefthook — markdown-to-typst pre-commit hooks
+#
+# Pre-commit stays fast: format, clippy, and only the tests related to the
+# staged files. The full suite, the bundled-typst legs, the rustdoc check and
+# `cargo publish --dry-run` run in CI.
+
+pre-commit:
+  parallel: false
+  commands:
+    fmt-check:
+      glob: "**/*.rs"
+      run: cargo fmt -- --check
+      fail_text: "rustfmt failed. Run 'cargo fmt' to fix."
+
+    clippy:
+      glob: "**/*.rs"
+      run: cargo clippy --all-targets -- -D warnings
+      fail_text: "clippy warnings found. Fix all warnings before committing."
+
+    # Runs only the tests related to the staged .rs files: file stems are used
+    # as libtest name filters (substring match). A filter that matches nothing
+    # runs zero tests and exits 0, so unrelated edits do not fail the hook.
+    related-test:
+      glob: "**/*.rs"
+      run: |
+        FILTERS=$(git diff --cached --name-only --diff-filter=d -- '*.rs' \
+          | sed 's|.*/||; s|\.rs$||' | grep -v -x -e mod -e main -e lib | sort -u)
+        if [ -z "$FILTERS" ]; then
+          echo "No related test modules for the staged .rs files, skipping."
+          exit 0
+        fi
+        echo "Related test filters: $(echo $FILTERS | tr '\n' ' ')"
+        # Word splitting is intended: each stem is a separate libtest filter.
+        # shellcheck disable=SC2086
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_QUARANTINE_PATH \
+          cargo test --lib --tests -- $FILTERS
+      fail_text: "Related tests failed. The full suite runs in CI."
+
+    no-main-commit:
+      run: |
+        BRANCH=$(git branch --show-current)
+        if [ "$BRANCH" = "main" ] || [ "$BRANCH" = "master" ]; then
+          echo "ERROR: Direct commits to $BRANCH are prohibited."
+          exit 1
+        fi
+      fail_text: "Direct commits to main/master are prohibited."
