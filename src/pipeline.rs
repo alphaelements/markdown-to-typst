@@ -67,8 +67,8 @@ use crate::deps::{self, Tool, ToolStatus, Version};
 pub use crate::mermaid::MMDC_TIMEOUT;
 use crate::mermaid::{convert_mermaid_blocks_with, mermaid_cache_dir, MermaidWarning};
 use crate::template::{
-    atomic_write, detect_fonts_with_extra, prepare_template, render_preamble, typst_import_path,
-    CoverMeta, FontOverride,
+    atomic_write, detect_fonts_with_extra, has_rest_sink, prepare_template,
+    render_preamble_for_template, typst_import_path, CoverMeta, FontOverride,
 };
 use crate::types::{FontData, PdfWarning, PdfWarningCode};
 
@@ -531,10 +531,13 @@ impl<'a> Pipeline<'a> {
             &template.path,
             config.template_dir,
         ));
+        if !has_rest_sink(&template_source) {
+            warnings.push(no_rest_warning(&template.path));
+        }
 
         let source = format!(
             "{}{}{}",
-            render_preamble(&import_path, &cover, &fonts),
+            render_preamble_for_template(&import_path, &cover, &fonts, &template_source),
             config.preamble_extra,
             body
         );
@@ -641,6 +644,16 @@ fn outdated_template_warnings(
         );
     }
     warnings
+}
+
+/// Message of `W_DOC_007`.
+const NO_REST_MESSAGE: &str = "テンプレートに ..rest パラメータがありません。新しいフロントマターキーが無視されます。テンプレートを更新してください";
+
+/// The template's `conf` cannot absorb keys it does not declare, so newer
+/// front matter keys never reach it.
+fn no_rest_warning(template: &Path) -> PdfWarning {
+    PdfWarning::new(PdfWarningCode::TemplateNoRest, NO_REST_MESSAGE)
+        .with_detail(template.display().to_string())
 }
 
 /// Finds Typst (required) and mmdc (optional) and hands them to `run`.
@@ -1520,9 +1533,87 @@ mod tests {
             )
             .unwrap();
         let codes: Vec<_> = out.warnings.iter().map(|w| w.code).collect();
-        assert_eq!(codes, [PdfWarningCode::TemplateOutdated]);
+        assert_eq!(
+            codes,
+            [
+                PdfWarningCode::TemplateOutdated,
+                PdfWarningCode::TemplateNoRest
+            ]
+        );
         let typ = std::fs::read_to_string(out.typ_path).unwrap();
         assert!(!typ.contains("documents:"), "{typ}");
+    }
+
+    fn export_with_template_source(
+        f: &Fixture,
+        conf_source: &str,
+        meta: CoverMeta,
+    ) -> (ExportOutcome, String) {
+        let custom = f.root.join("custom.typ");
+        std::fs::write(&custom, conf_source).unwrap();
+        let spec = custom.display().to_string();
+        let mut config = f.config();
+        config.template = Some(&spec);
+        config.meta = meta;
+        let out = Pipeline::new(config)
+            .export_pdf_with("x\n", "d", &f.typst(), None)
+            .unwrap();
+        let typ = std::fs::read_to_string(&out.typ_path).unwrap();
+        (out, typ)
+    }
+
+    #[test]
+    fn a_template_without_a_rest_sink_gets_one_no_rest_warning_and_only_declared_keys() {
+        let f = fixture();
+        let meta = CoverMeta {
+            title: "T".into(),
+            features: Some(vec!["F".into()]),
+            logo: Some("l.png".into()),
+            ..CoverMeta::default()
+        };
+        let (out, typ) = export_with_template_source(
+            &f,
+            "#let conf(title: none, features: none, doc) = doc\n",
+            meta,
+        );
+        let no_rest: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|w| w.code == PdfWarningCode::TemplateNoRest)
+            .collect();
+        assert_eq!(no_rest.len(), 1);
+        assert!(no_rest[0].message.contains("..rest"), "{:?}", no_rest[0]);
+        assert!(typ.contains("features: (\"F\", ),"), "{typ}");
+        assert!(!typ.contains("logo:"), "{typ}");
+        assert!(!typ.contains("approvers:"), "{typ}");
+    }
+
+    #[test]
+    fn a_template_with_a_rest_sink_gets_every_key_and_no_no_rest_warning() {
+        let f = fixture();
+        let meta = CoverMeta {
+            title: "T".into(),
+            logo: Some("l.png".into()),
+            ..CoverMeta::default()
+        };
+        let (out, typ) =
+            export_with_template_source(&f, "#let conf(title: none, ..rest, doc) = doc\n", meta);
+        assert!(
+            out.warnings
+                .iter()
+                .all(|w| w.code != PdfWarningCode::TemplateNoRest),
+            "{:?}",
+            out.warnings
+        );
+        assert!(typ.contains("logo: \"l.png\","), "{typ}");
+        assert!(typ.contains("approvers: none,"), "{typ}");
+    }
+
+    #[test]
+    fn the_builtin_templates_never_warn_about_a_missing_rest_sink() {
+        let f = fixture();
+        let out = export(&f, "doc", "x\n", &f.typst(), None).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
     }
 
     #[test]

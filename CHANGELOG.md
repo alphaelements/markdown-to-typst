@@ -5,6 +5,57 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- `template::CoverMeta` now derives `Serialize`/`Deserialize` (every field is
+  optional on the wire) and gains `features`, `applications`, `approvers`,
+  `revision_history`, `abstract_text` (front matter key `abstract`),
+  `index_terms`, `bibliography`, `logo` and `style`, with the types
+  `Approver`, `RevisionEntry` and `StyleOverrides`.
+- `template::AuthorField` (`Single` / `SimpleList` / `Detailed`) and
+  `AuthorInfo`.
+- `template::has_rest_sink` and `template::render_preamble_for_template`.
+- `PdfWarningCode::TemplateNoRest` (diagnostic `W_DOC_007`): the template's
+  `conf` has no `..rest` sink, so newer front matter keys are ignored.
+- Shared components in the built-in `default.typ` (`approval-table`,
+  `revision-history-table`, `author-block`, `features-list`, `abstract-block`,
+  `index-terms-block`, `param-table-style`); `report.typ` and `spec.typ` use
+  them and show every extended key. All three `conf` functions accept the new
+  parameters and a `..rest` sink.
+
+- New built-in template `design.typ` (`BuiltinTemplate::Design`) for design
+  documents: cover with a document-info table and approval boxes (prepared /
+  checked / approved), the revision history right after the cover, a header
+  with document id, title and page N / M, a version / date footer and
+  1.1.1.1 heading numbering.
+- New built-in template `datasheet.typ` (`BuiltinTemplate::Datasheet`): a
+  single-column cover with the product name, subtitle, Features and
+  Applications side by side and a Description, a two-column sans body, tables
+  that span both columns (header row grey, striped rows; tables of more than
+  24 rows stay in the column flow so they can break across pages), a header
+  with the document id and "page N / M", a copyright / date footer and the
+  revision history and approvals on a last page.
+- New built-in template `paper.typ` (`BuiltinTemplate::Paper`): IEEE-style two
+  columns (12pt gutter, serif 10pt) with a full-width centred title, a 3-per-row
+  author grid, an italic abstract and index terms. `lang: "en"` gives centred
+  upper-case Roman-numeral headings, italic `A.` sub-headings, "Fig. 1" and
+  "TABLE I" captions (table caption above); other languages keep numbered
+  headings and Japanese labels.
+
+### Changed
+
+- `report.typ`: the running header shows the document id, tables always get a
+  grey header row and striped rows, and figure captions read "**Fig. N.**"
+  followed by the caption in italics.
+- **Breaking:** `CoverMeta::author` is `Option<AuthorField>` instead of
+  `Option<String>` (`"name".into()` still works).
+- `render_preamble` always passes the extended keys, as `none` when unset.
+- `CoverMeta::restrict_to_template` keeps every field for a template whose
+  `conf` has a `..rest` sink; other templates are filtered as before and the
+  pipeline reports `TemplateNoRest`.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

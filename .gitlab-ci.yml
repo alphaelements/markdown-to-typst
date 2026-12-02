@@ -16,6 +16,7 @@ workflow:
 
 stages:
   - lint
+  - security
   - test
   - publish
 
@@ -40,6 +41,20 @@ clippy-bundled-typst:
   stage: lint
   script:
     - cargo clippy --all-targets --features bundled-typst -- -D warnings
+
+cargo-audit:
+  stage: security
+  script:
+    - cargo install cargo-audit --locked || true
+    - cargo audit
+  allow_failure: true
+
+cargo-deny:
+  stage: security
+  script:
+    - cargo install cargo-deny --locked || true
+    - cargo deny check licenses sources
+  allow_failure: true
 
 doc-check:
   stage: lint

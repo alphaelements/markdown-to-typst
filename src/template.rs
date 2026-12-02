@@ -3,7 +3,7 @@
 //! # Where templates live
 //!
 //! A *template directory* (chosen by the caller, for example
-//! `<project>/templates/`) holds one `.typ` file per template. Three are built
+//! `<project>/templates/`) holds one `.typ` file per template. Six are built
 //! into the crate:
 //!
 //! | File         | Purpose                                              |
@@ -11,6 +11,9 @@
 //! | `default.typ`| General purpose: cover, table of contents, running header, page numbers |
 //! | `report.typ` | Reports: serif body, organization on the cover, a new page per chapter |
 //! | `spec.typ`   | Specifications: document-info table on the cover, deeper numbering, shaded table headers |
+//! | `design.typ` | Design documents: document-info table and approval boxes on the cover, revision history before the contents, document id / page N of M header |
+//! | `datasheet.typ` | Datasheets: single-column cover with features and applications, two-column body, full-width parameter tables, page N of M header |
+//! | `paper.typ`  | Papers: two-column IEEE-style layout, full-width title / authors / abstract, Roman-numeral headings in English |
 //!
 //! The first export creates whichever of these is missing
 //! ([`ensure_templates`]). A file that already exists is **never**
@@ -36,9 +39,11 @@
 //! # Custom templates
 //!
 //! A custom template is any `.typ` file that exports a `conf` function with
-//! the same signature as `default.typ`. Name one that lives in the template
-//! directory by its stem (`report`), or point at any other file by path
-//! ([`prepare_template`]).
+//! the same signature as `default.typ`. End the parameter list with `..rest`
+//! so keys added in later releases are accepted; without it the template only
+//! receives the keys it declares and the export reports `TemplateNoRest`
+//! ([`has_rest_sink`]). Name one that lives in the template directory by its
+//! stem (`report`), or point at any other file by path ([`prepare_template`]).
 //!
 //! # Fonts
 //!
@@ -55,6 +60,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::types::FontData;
 
@@ -132,26 +138,41 @@ fn expand_tilde_with(path: &str, home: Option<String>) -> String {
 pub enum BuiltinTemplate {
     /// General purpose: cover, table of contents, running header, page numbers.
     Default,
+    /// Datasheets: single-column cover with features and applications, two-column
+    /// body, full-width parameter tables.
+    Datasheet,
     /// Reports: serif body, organization on the cover, a new page per chapter.
     Report,
+    /// Papers: two-column IEEE-style layout with a full-width title block,
+    /// authors, abstract and index terms.
+    Paper,
     /// Specifications: document-info table on the cover, deeper numbering.
     Spec,
+    /// Design documents: document-info table and approval boxes on the cover,
+    /// revision history before the contents, document id / page N of M header.
+    Design,
 }
 
 impl BuiltinTemplate {
     /// Every built-in template, in creation order.
-    pub const ALL: [BuiltinTemplate; 3] = [
+    pub const ALL: [BuiltinTemplate; 6] = [
         BuiltinTemplate::Default,
+        BuiltinTemplate::Datasheet,
         BuiltinTemplate::Report,
+        BuiltinTemplate::Paper,
         BuiltinTemplate::Spec,
+        BuiltinTemplate::Design,
     ];
 
     /// File stem, which is also the name callers pass to select it.
     pub fn name(self) -> &'static str {
         match self {
             BuiltinTemplate::Default => "default",
+            BuiltinTemplate::Datasheet => "datasheet",
             BuiltinTemplate::Report => "report",
+            BuiltinTemplate::Paper => "paper",
             BuiltinTemplate::Spec => "spec",
+            BuiltinTemplate::Design => "design",
         }
     }
 
@@ -159,8 +180,11 @@ impl BuiltinTemplate {
     pub fn file_name(self) -> &'static str {
         match self {
             BuiltinTemplate::Default => "default.typ",
+            BuiltinTemplate::Datasheet => "datasheet.typ",
             BuiltinTemplate::Report => "report.typ",
+            BuiltinTemplate::Paper => "paper.typ",
             BuiltinTemplate::Spec => "spec.typ",
+            BuiltinTemplate::Design => "design.typ",
         }
     }
 
@@ -168,8 +192,11 @@ impl BuiltinTemplate {
     pub fn source(self) -> &'static str {
         match self {
             BuiltinTemplate::Default => include_str!("templates/default.typ"),
+            BuiltinTemplate::Datasheet => include_str!("templates/datasheet.typ"),
             BuiltinTemplate::Report => include_str!("templates/report.typ"),
+            BuiltinTemplate::Paper => include_str!("templates/paper.typ"),
             BuiltinTemplate::Spec => include_str!("templates/spec.typ"),
+            BuiltinTemplate::Design => include_str!("templates/design.typ"),
         }
     }
 }
@@ -186,7 +213,7 @@ impl BuiltinTemplate {
 ///
 /// let dir = tempfile::tempdir()?;
 /// let created = ensure_templates(dir.path())?;
-/// assert_eq!(created.len(), 3);
+/// assert_eq!(created.len(), markdown_to_typst::template::BuiltinTemplate::ALL.len());
 /// // A second call creates nothing and leaves edits alone.
 /// assert!(ensure_templates(dir.path())?.is_empty());
 /// # Ok::<(), anyhow::Error>(())
@@ -681,7 +708,106 @@ pub fn detect_fonts_with_extra(_typst: &Path, extra: &[FontData]) -> Result<Font
 
 // --- Preamble ----------------------------------------------
 
+/// Who wrote the document, in the three shapes front matter can take.
+///
+/// Deserializes untagged and is tried in declaration order: a string is
+/// [`AuthorField::Single`], an array of strings is [`AuthorField::SimpleList`],
+/// and an array of objects is [`AuthorField::Detailed`].
+///
+/// # Examples
+///
+/// ```
+/// use markdown_to_typst::template::AuthorField;
+///
+/// let single: AuthorField = serde_json::from_str("\"Taro\"").unwrap();
+/// assert_eq!(single, AuthorField::Single("Taro".into()));
+/// let list: AuthorField = serde_json::from_str("[\"Taro\", \"Hanako\"]").unwrap();
+/// assert!(matches!(list, AuthorField::SimpleList(names) if names.len() == 2));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuthorField {
+    /// One author, named only.
+    Single(String),
+    /// Several authors, named only.
+    SimpleList(Vec<String>),
+    /// Several authors with affiliation and e-mail.
+    Detailed(Vec<AuthorInfo>),
+}
+
+impl From<&str> for AuthorField {
+    fn from(name: &str) -> Self {
+        Self::Single(name.to_owned())
+    }
+}
+
+impl From<String> for AuthorField {
+    fn from(name: String) -> Self {
+        Self::Single(name)
+    }
+}
+
+/// One author of an [`AuthorField::Detailed`] list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorInfo {
+    /// Display name.
+    pub name: String,
+    /// Organization the author belongs to.
+    #[serde(default)]
+    pub affiliation: Option<String>,
+    /// Contact e-mail address.
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+/// One signer of the approval table (`approvers` in `conf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approver {
+    /// Role shown as the column heading, for example "Reviewer".
+    pub role: String,
+    /// Person holding the role; an empty cell when `None`.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// One row of the revision history table (`revision-history` in `conf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionEntry {
+    /// Document version of the revision.
+    pub version: String,
+    /// Revision date.
+    pub date: String,
+    /// Person who made the revision.
+    pub author: String,
+    /// What changed.
+    pub description: String,
+}
+
+/// Colour overrides handed to the template as `style` in `conf`.
+///
+/// Values are colour strings the template turns into Typst colours (for
+/// example `"#1a5fb4"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StyleOverrides {
+    /// Accent colour (headings rules, links).
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// Background of table header rows.
+    #[serde(default)]
+    pub table_header_fill: Option<String>,
+    /// Background of striped table rows.
+    #[serde(default)]
+    pub table_stripe_fill: Option<String>,
+}
+
 /// Cover-page metadata handed to the template's `conf` function.
+///
+/// Every field is optional on the wire (`serde(default)`), so front matter
+/// written before a field existed still deserializes unchanged.
 ///
 /// # Examples
 ///
@@ -696,14 +822,15 @@ pub fn detect_fonts_with_extra(_typst: &Path, extra: &[FontData]) -> Result<Font
 /// };
 /// assert_eq!(meta.title, "Design");
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CoverMeta {
     /// Document title shown on the cover.
     pub title: String,
     /// Subtitle shown under the title.
     pub subtitle: Option<String>,
-    /// Author shown on the cover.
-    pub author: Option<String>,
+    /// Author(s) shown on the cover.
+    pub author: Option<AuthorField>,
     /// Display date; the template falls back to today when `None`.
     pub date: Option<String>,
     /// `Some(b)` forces the template's `show-toc` switch; `None` leaves the
@@ -720,15 +847,37 @@ pub struct CoverMeta {
     /// Titles of the documents merged into a bundle PDF, in order; shown on
     /// the cover (`documents` in `conf`). Empty for a single-document export.
     pub documents: Vec<String>,
+    /// Key features as a bullet list (`features` in `conf`).
+    pub features: Option<Vec<String>>,
+    /// Typical applications as a bullet list (`applications` in `conf`).
+    pub applications: Option<Vec<String>>,
+    /// Approval table columns (`approvers` in `conf`).
+    pub approvers: Option<Vec<Approver>>,
+    /// Revision history rows (`revision-history` in `conf`).
+    pub revision_history: Option<Vec<RevisionEntry>>,
+    /// Abstract text (`abstract-text` in `conf`; the `abstract` front matter key).
+    #[serde(rename = "abstract")]
+    pub abstract_text: Option<String>,
+    /// Keywords (`index-terms` in `conf`).
+    pub index_terms: Option<Vec<String>>,
+    /// Path of a bibliography file (`bibliography` in `conf`).
+    pub bibliography: Option<String>,
+    /// Path of a logo image (`logo` in `conf`).
+    pub logo: Option<String>,
+    /// Colour overrides (`style` in `conf`).
+    pub style: Option<StyleOverrides>,
 }
 
 impl CoverMeta {
-    /// Drops the extended cover fields (`doc-id`, `version`, `status`,
-    /// `organization`) that `template_source`'s `conf` signature does not
-    /// declare. Templates are never overwritten once generated, so a project
-    /// may still carry a `default.typ` from before these parameters existed;
-    /// passing them to it would fail the Typst compile with "unexpected
-    /// argument".
+    /// Drops the cover fields that `template_source`'s `conf` signature cannot
+    /// take. Templates are never overwritten once generated, so a project may
+    /// still carry a `default.typ` from before a parameter existed; passing it
+    /// would fail the Typst compile with "unexpected argument".
+    ///
+    /// A `conf` with a `..rest` argument sink accepts every key, so nothing is
+    /// dropped. Otherwise only the fields `conf` declares are kept, and the
+    /// caller should warn that newer front matter keys are ignored
+    /// ([`has_rest_sink`]).
     ///
     /// # Examples
     ///
@@ -737,10 +886,16 @@ impl CoverMeta {
     ///
     /// let meta = CoverMeta { doc_id: Some("D-1".into()), ..CoverMeta::default() };
     /// // A template whose `conf` does not declare `doc-id` cannot receive it.
-    /// let meta = meta.restrict_to_template("#let conf(title: none, body) = body");
-    /// assert_eq!(meta.doc_id, None);
+    /// let kept = meta.clone().restrict_to_template("#let conf(title: none, body) = body");
+    /// assert_eq!(kept.doc_id, None);
+    /// // A `..rest` sink takes everything.
+    /// let kept = meta.restrict_to_template("#let conf(title: none, ..rest, body) = body");
+    /// assert_eq!(kept.doc_id.as_deref(), Some("D-1"));
     /// ```
     pub fn restrict_to_template(mut self, template_source: &str) -> Self {
+        if has_rest_sink(template_source) {
+            return self;
+        }
         let declares = |param: &str| declares_param(template_source, param);
         if !declares("doc-id") {
             self.doc_id = None;
@@ -757,8 +912,138 @@ impl CoverMeta {
         if !declares("documents") {
             self.documents.clear();
         }
+        if !declares("features") {
+            self.features = None;
+        }
+        if !declares("applications") {
+            self.applications = None;
+        }
+        if !declares("approvers") {
+            self.approvers = None;
+        }
+        if !declares("revision-history") {
+            self.revision_history = None;
+        }
+        if !declares("abstract-text") {
+            self.abstract_text = None;
+        }
+        if !declares("index-terms") {
+            self.index_terms = None;
+        }
+        if !declares("bibliography") {
+            self.bibliography = None;
+        }
+        if !declares("logo") {
+            self.logo = None;
+        }
+        if !declares("style") {
+            self.style = None;
+        }
         self
     }
+}
+
+/// `true` when the `conf` function in `template_source` ends its parameter
+/// list with an argument sink (`..rest` or the anonymous `..`), so it accepts
+/// any key `conf.with` passes. Only the `#let conf(...)` signature is
+/// inspected, with `//` and `/* */` comments skipped: a `..` in a comment or
+/// in the body does not count.
+///
+/// # Examples
+///
+/// ```
+/// use markdown_to_typst::template::has_rest_sink;
+///
+/// assert!(has_rest_sink("#let conf(title: none, ..rest, doc) = doc"));
+/// assert!(has_rest_sink("#let conf(title: none, .., doc) = doc"));
+/// assert!(!has_rest_sink("#let conf(title: none, doc) = doc"));
+/// ```
+pub fn has_rest_sink(template_source: &str) -> bool {
+    const SIGNATURE_START: &str = "#let conf(";
+    let Some(at) = template_source.find(SIGNATURE_START) else {
+        return false;
+    };
+    let signature: Vec<char> = template_source[at + SIGNATURE_START.len()..]
+        .chars()
+        .collect();
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut i = 0;
+    while i < signature.len() {
+        let c = signature[i];
+        if in_string {
+            match c {
+                '\\' => i += 1,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match c {
+                '"' => in_string = true,
+                '/' if signature.get(i + 1) == Some(&'/') => {
+                    while signature.get(i + 1).is_some_and(|n| *n != '\n') {
+                        i += 1;
+                    }
+                }
+                '/' if signature.get(i + 1) == Some(&'*') => {
+                    i = skip_block_comment(&signature, i);
+                }
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                '.' if depth == 1
+                    && signature.get(i + 1) == Some(&'.')
+                    && is_sink_target(&signature[i + 2..]) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Index of the last character of the (possibly nested) block comment that
+/// opens at `start`, or the end of `chars` when it is unterminated.
+fn skip_block_comment(chars: &[char], start: usize) -> usize {
+    let mut nesting = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('/', Some('*')) => {
+                nesting += 1;
+                i += 2;
+            }
+            ('*', Some('/')) => {
+                nesting -= 1;
+                i += 2;
+                if nesting == 0 {
+                    return i - 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// `true` when `after_dots` (the text following a `..` in a parameter list)
+/// is a sink name, or nothing but whitespace before `,` / `)` (anonymous sink).
+fn is_sink_target(after_dots: &[char]) -> bool {
+    let named = after_dots
+        .first()
+        .is_some_and(|n| n.is_alphabetic() || *n == '_');
+    named
+        || after_dots
+            .iter()
+            .find(|c| !c.is_whitespace())
+            .is_some_and(|c| matches!(c, ',' | ')'))
 }
 
 /// `true` when `source` contains `<param>:` as a whole parameter name (not the
@@ -804,18 +1089,94 @@ pub fn typst_string(s: &str) -> String {
 }
 
 fn typst_array(items: &[String]) -> String {
+    typst_list(items.iter().map(|item| typst_string(item)))
+}
+
+fn typst_list(items: impl IntoIterator<Item = String>) -> String {
     let mut out = String::from("(");
     for item in items {
-        out.push_str(&typst_string(item));
+        out.push_str(&item);
         out.push_str(", ");
     }
     out.push(')');
     out
 }
 
+fn typst_opt_string(value: Option<&str>) -> String {
+    value.map_or_else(|| "none".to_owned(), typst_string)
+}
+
+fn typst_dict<'a>(entries: impl IntoIterator<Item = (&'a str, String)>) -> String {
+    let rendered: Vec<String> = entries
+        .into_iter()
+        .map(|(key, value)| format!("{key}: {value}"))
+        .collect();
+    if rendered.is_empty() {
+        "(:)".to_owned()
+    } else {
+        format!("({})", rendered.join(", "))
+    }
+}
+
+fn typst_author(author: &AuthorField) -> String {
+    match author {
+        AuthorField::Single(name) => typst_string(name),
+        AuthorField::SimpleList(names) => typst_array(names),
+        AuthorField::Detailed(authors) => typst_list(authors.iter().map(|a| {
+            typst_dict([
+                ("name", typst_string(&a.name)),
+                ("affiliation", typst_opt_string(a.affiliation.as_deref())),
+                ("email", typst_opt_string(a.email.as_deref())),
+            ])
+        })),
+    }
+}
+
+fn typst_opt_array(items: Option<&Vec<String>>) -> String {
+    items.map_or_else(|| "none".to_owned(), |items| typst_array(items))
+}
+
+fn typst_approvers(approvers: &[Approver]) -> String {
+    typst_list(approvers.iter().map(|a| {
+        typst_dict([
+            ("role", typst_string(&a.role)),
+            ("name", typst_opt_string(a.name.as_deref())),
+        ])
+    }))
+}
+
+fn typst_revisions(entries: &[RevisionEntry]) -> String {
+    typst_list(entries.iter().map(|e| {
+        typst_dict([
+            ("version", typst_string(&e.version)),
+            ("date", typst_string(&e.date)),
+            ("author", typst_string(&e.author)),
+            ("description", typst_string(&e.description)),
+        ])
+    }))
+}
+
+fn typst_style(style: &StyleOverrides) -> String {
+    typst_dict(
+        [
+            ("accent-color", &style.accent_color),
+            ("table-header-fill", &style.table_header_fill),
+            ("table-stripe-fill", &style.table_stripe_fill),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.as_deref().map(|v| (key, typst_string(v)))),
+    )
+}
+
 /// The `#import` + `#show: conf.with(...)` header that applies `import_path`
 /// (from [`typst_import_path`]) to the body that follows. Fonts the system
 /// lacks are omitted so the template's own defaults stay in force.
+///
+/// The extended keys (`features`, `applications`, `approvers`,
+/// `revision-history`, `abstract-text`, `index-terms`, `bibliography`, `logo`,
+/// `style`) are always passed, as `none` when unset, so the template receives
+/// every key. Use [`render_preamble_for_template`] when the template may be an
+/// older one whose `conf` lacks a `..rest` sink.
 ///
 /// # Examples
 ///
@@ -826,15 +1187,60 @@ fn typst_array(items: &[String]) -> String {
 /// let preamble = render_preamble("/templates/default.typ", &meta, &FontSelection::default());
 /// assert!(preamble.starts_with("#import \"/templates/default.typ\": conf"));
 /// assert!(preamble.contains("title: \"Doc\""));
+/// assert!(preamble.contains("features: none"));
 /// ```
 pub fn render_preamble(import_path: &str, meta: &CoverMeta, fonts: &FontSelection) -> String {
+    render_conf_call(import_path, meta, fonts, |_| true)
+}
+
+/// [`render_preamble`] for a known template: when its `conf` has no `..rest`
+/// sink, the extended keys it does not declare are left out instead of passed
+/// as `none`, which Typst would reject as an unexpected argument. Pair it with
+/// [`CoverMeta::restrict_to_template`].
+///
+/// # Examples
+///
+/// ```
+/// use markdown_to_typst::template::{render_preamble_for_template, CoverMeta, FontSelection};
+///
+/// let legacy = "#let conf(title: none, doc) = doc";
+/// let out = render_preamble_for_template(
+///     "/t.typ",
+///     &CoverMeta::default(),
+///     &FontSelection::default(),
+///     legacy,
+/// );
+/// assert!(!out.contains("features"));
+/// ```
+pub fn render_preamble_for_template(
+    import_path: &str,
+    meta: &CoverMeta,
+    fonts: &FontSelection,
+    template_source: &str,
+) -> String {
+    let sink = has_rest_sink(template_source);
+    render_conf_call(import_path, meta, fonts, |key| {
+        sink || declares_param(template_source, key)
+    })
+}
+
+fn render_conf_call(
+    import_path: &str,
+    meta: &CoverMeta,
+    fonts: &FontSelection,
+    accepts: impl Fn(&str) -> bool,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#import {}: conf", typst_string(import_path));
     out.push_str("#show: conf.with(\n");
     let _ = writeln!(out, "  title: {},", typst_string(&meta.title));
+    if let Some(subtitle) = &meta.subtitle {
+        let _ = writeln!(out, "  subtitle: {},", typst_string(subtitle));
+    }
+    if let Some(author) = &meta.author {
+        let _ = writeln!(out, "  author: {},", typst_author(author));
+    }
     for (key, value) in [
-        ("subtitle", &meta.subtitle),
-        ("author", &meta.author),
         ("date", &meta.date),
         ("doc-id", &meta.doc_id),
         ("version", &meta.version),
@@ -850,6 +1256,43 @@ pub fn render_preamble(import_path: &str, meta: &CoverMeta, fonts: &FontSelectio
     }
     if !meta.documents.is_empty() {
         let _ = writeln!(out, "  documents: {},", typst_array(&meta.documents));
+    }
+    let extended = [
+        ("features", typst_opt_array(meta.features.as_ref())),
+        ("applications", typst_opt_array(meta.applications.as_ref())),
+        (
+            "approvers",
+            meta.approvers
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), typst_approvers),
+        ),
+        (
+            "revision-history",
+            meta.revision_history
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), typst_revisions),
+        ),
+        (
+            "abstract-text",
+            typst_opt_string(meta.abstract_text.as_deref()),
+        ),
+        ("index-terms", typst_opt_array(meta.index_terms.as_ref())),
+        (
+            "bibliography",
+            typst_opt_string(meta.bibliography.as_deref()),
+        ),
+        ("logo", typst_opt_string(meta.logo.as_deref())),
+        (
+            "style",
+            meta.style
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), typst_style),
+        ),
+    ];
+    for (key, value) in extended {
+        if accepts(key) {
+            let _ = writeln!(out, "  {key}: {value},");
+        }
     }
     if !fonts.sans.is_empty() {
         let _ = writeln!(out, "  font-sans: {},", typst_array(&fonts.sans));
@@ -875,10 +1318,10 @@ mod tests {
     // --- ensure_templates ---
 
     #[test]
-    fn ensure_creates_all_three_templates_when_dir_is_absent() {
+    fn ensure_creates_every_template_when_dir_is_absent() {
         let h = dir();
         let created = ensure_templates(h.path()).unwrap();
-        assert_eq!(created.len(), 3);
+        assert_eq!(created.len(), BuiltinTemplate::ALL.len());
         for t in BuiltinTemplate::ALL {
             let p = h.path().join(t.file_name());
             assert_eq!(fs::read_to_string(&p).unwrap(), t.source(), "{p:?}");
@@ -933,7 +1376,7 @@ mod tests {
         let h = dir();
         let nested = h.path().join("a/b/tpl");
         let created = ensure_templates(&nested).unwrap();
-        assert_eq!(created.len(), 3);
+        assert_eq!(created.len(), BuiltinTemplate::ALL.len());
         for t in BuiltinTemplate::ALL {
             assert!(nested.join(t.file_name()).is_file(), "{}", t.file_name());
         }
@@ -1001,8 +1444,12 @@ mod tests {
     }
 
     #[test]
-    fn report_and_spec_import_shared_parts_from_default() {
-        for t in [BuiltinTemplate::Report, BuiltinTemplate::Spec] {
+    fn report_spec_and_design_import_shared_parts_from_default() {
+        for t in [
+            BuiltinTemplate::Report,
+            BuiltinTemplate::Spec,
+            BuiltinTemplate::Design,
+        ] {
             assert!(
                 t.source().contains("#import \"default.typ\":"),
                 "{}",
@@ -1021,7 +1468,10 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("not found"), "{message}");
         assert!(!message.contains("parts"), "{message}");
-        assert_eq!(list_templates(h.path()), vec!["default", "report", "spec"]);
+        assert_eq!(
+            list_templates(h.path()),
+            vec!["datasheet", "default", "design", "paper", "report", "spec"]
+        );
     }
 
     #[test]
@@ -1076,7 +1526,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("'nope'"), "{err}");
-        assert!(err.contains("default, report, spec"), "{err}");
+        assert!(
+            err.contains("datasheet, default, design, paper, report, spec"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1543,6 +1996,7 @@ mod tests {
             (BuiltinTemplate::Default, "#let cover-page("),
             (BuiltinTemplate::Report, "#let report-cover("),
             (BuiltinTemplate::Spec, "#let spec-cover("),
+            (BuiltinTemplate::Design, "#let design-cover("),
         ] {
             let src = template.source();
             let cover = src
@@ -1560,7 +2014,11 @@ mod tests {
         // A project may keep an older default.typ (never overwritten) beside
         // a freshly generated report/spec; an import of a name the old file
         // lacks would fail to compile.
-        for template in [BuiltinTemplate::Report, BuiltinTemplate::Spec] {
+        for template in [
+            BuiltinTemplate::Report,
+            BuiltinTemplate::Spec,
+            BuiltinTemplate::Design,
+        ] {
             let src = template.source();
             let import = src
                 .lines()
@@ -1579,5 +2037,665 @@ mod tests {
         };
         let out = render_preamble("/t.typ", &meta, &FontSelection::default());
         assert!(out.contains(r#"title: "x\"); #panic(\"pwn","#), "{out}");
+    }
+
+    // --- P4: extended cover fields, AuthorField, `..rest` detection ---
+
+    fn full_meta() -> CoverMeta {
+        CoverMeta {
+            title: "T".into(),
+            author: Some(AuthorField::Detailed(vec![
+                AuthorInfo {
+                    name: "Taro".into(),
+                    affiliation: Some("Acme".into()),
+                    email: Some("t@example.com".into()),
+                },
+                AuthorInfo {
+                    name: "Hanako".into(),
+                    affiliation: None,
+                    email: None,
+                },
+            ])),
+            features: Some(vec!["Fast".into(), "Small".into()]),
+            applications: Some(vec!["Robots".into()]),
+            approvers: Some(vec![
+                Approver {
+                    role: "Lead".into(),
+                    name: Some("Taro".into()),
+                },
+                Approver {
+                    role: "QA".into(),
+                    name: None,
+                },
+            ]),
+            revision_history: Some(vec![RevisionEntry {
+                version: "1.0".into(),
+                date: "2026-01-01".into(),
+                author: "Taro".into(),
+                description: "First".into(),
+            }]),
+            abstract_text: Some("say \"hi\" \\ there".into()),
+            index_terms: Some(vec!["a".into(), "b".into()]),
+            bibliography: Some("refs.bib".into()),
+            logo: Some("logo.png".into()),
+            style: Some(StyleOverrides {
+                accent_color: Some("#ff0000".into()),
+                table_header_fill: Some("#eeeeee".into()),
+                table_stripe_fill: None,
+            }),
+            ..CoverMeta::default()
+        }
+    }
+
+    fn from_json(json: &str) -> Result<CoverMeta, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn cover_meta_round_trips_with_every_extended_field() {
+        let meta = full_meta();
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(from_json(&json).unwrap(), meta);
+    }
+
+    #[test]
+    fn cover_meta_without_extended_keys_deserializes_with_none() {
+        let meta = from_json(r#"{"title": "T", "author": "Taro", "doc_id": "D-1"}"#).unwrap();
+        assert_eq!(meta.author, Some(AuthorField::Single("Taro".into())));
+        assert_eq!(meta.doc_id.as_deref(), Some("D-1"));
+        assert_eq!(meta.features, None);
+        assert_eq!(meta.applications, None);
+        assert_eq!(meta.approvers, None);
+        assert_eq!(meta.revision_history, None);
+        assert_eq!(meta.abstract_text, None);
+        assert_eq!(meta.index_terms, None);
+        assert_eq!(meta.bibliography, None);
+        assert_eq!(meta.logo, None);
+        assert_eq!(meta.style, None);
+    }
+
+    #[test]
+    fn cover_meta_reads_the_frontmatter_key_names() {
+        let meta = from_json(
+            r##"{
+                "features": ["f"], "applications": ["a"],
+                "approvers": [{"role": "Lead"}],
+                "revision_history": [{"version": "1", "date": "d", "author": "x", "description": "y"}],
+                "abstract": "text", "index_terms": ["k"], "bibliography": "b.bib",
+                "logo": "l.png", "style": {"accent_color": "#fff"}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(meta.abstract_text.as_deref(), Some("text"));
+        assert_eq!(
+            meta.approvers,
+            Some(vec![Approver {
+                role: "Lead".into(),
+                name: None
+            }])
+        );
+        assert_eq!(meta.revision_history.unwrap()[0].description, "y");
+        assert_eq!(meta.style.unwrap().accent_color.as_deref(), Some("#fff"));
+    }
+
+    #[test]
+    fn author_field_accepts_single_simple_list_and_detailed() {
+        let single = from_json(r#"{"author": "太郎"}"#).unwrap();
+        assert_eq!(single.author, Some(AuthorField::Single("太郎".into())));
+        let list = from_json(r#"{"author": ["太郎", "花子"]}"#).unwrap();
+        assert_eq!(
+            list.author,
+            Some(AuthorField::SimpleList(vec!["太郎".into(), "花子".into()]))
+        );
+        let detailed = from_json(
+            r#"{"author": [{"name": "太郎", "affiliation": "A社", "email": "t@example.com"}, {"name": "花子"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detailed.author,
+            Some(AuthorField::Detailed(vec![
+                AuthorInfo {
+                    name: "太郎".into(),
+                    affiliation: Some("A社".into()),
+                    email: Some("t@example.com".into()),
+                },
+                AuthorInfo {
+                    name: "花子".into(),
+                    affiliation: None,
+                    email: None,
+                },
+            ]))
+        );
+        assert_eq!(from_json("{}").unwrap().author, None);
+    }
+
+    #[test]
+    fn author_field_round_trips_each_variant() {
+        for author in [
+            AuthorField::Single("a".into()),
+            AuthorField::SimpleList(vec!["a".into(), "b".into()]),
+            AuthorField::Detailed(vec![AuthorInfo {
+                name: "a".into(),
+                affiliation: None,
+                email: Some("e".into()),
+            }]),
+        ] {
+            let json = serde_json::to_string(&author).unwrap();
+            assert_eq!(serde_json::from_str::<AuthorField>(&json).unwrap(), author);
+        }
+    }
+
+    #[test]
+    fn author_field_rejects_mixed_nameless_and_numeric_input() {
+        assert!(from_json(r#"{"author": ["太郎", {"name": "花子"}]}"#).is_err());
+        assert!(from_json(r#"{"author": [{"affiliation": "A社"}]}"#).is_err());
+        assert!(from_json(r#"{"author": 3}"#).is_err());
+        assert_eq!(
+            from_json(r#"{"author": []}"#).unwrap().author,
+            Some(AuthorField::SimpleList(vec![]))
+        );
+    }
+
+    #[test]
+    fn extended_keys_reject_a_type_mismatch() {
+        assert!(from_json(r#"{"approvers": "太郎"}"#).is_err());
+        assert!(from_json(r#"{"features": 3}"#).is_err());
+    }
+
+    #[test]
+    fn style_overrides_reject_unknown_keys() {
+        assert!(from_json(r#"{"style": {"unknown_key": "x"}}"#).is_err());
+        let partial = from_json(r##"{"style": {"accent_color": "#ff0000"}}"##).unwrap();
+        let style = partial.style.unwrap();
+        assert_eq!(style.table_header_fill, None);
+        assert_eq!(style.table_stripe_fill, None);
+    }
+
+    #[test]
+    fn preamble_passes_every_extended_key_as_none_when_unset() {
+        let out = render_preamble("/t.typ", &CoverMeta::default(), &FontSelection::default());
+        for key in [
+            "features",
+            "applications",
+            "approvers",
+            "revision-history",
+            "abstract-text",
+            "index-terms",
+            "bibliography",
+            "logo",
+            "style",
+        ] {
+            assert!(out.contains(&format!("  {key}: none,\n")), "{key}: {out}");
+        }
+    }
+
+    #[test]
+    fn preamble_renders_extended_values_as_typst_literals() {
+        let out = render_preamble("/t.typ", &full_meta(), &FontSelection::default());
+        assert!(
+            out.contains("  features: (\"Fast\", \"Small\", ),\n"),
+            "{out}"
+        );
+        assert!(out.contains("  applications: (\"Robots\", ),\n"), "{out}");
+        assert!(
+            out.contains(
+                "  approvers: ((role: \"Lead\", name: \"Taro\"), (role: \"QA\", name: none), ),\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "  revision-history: ((version: \"1.0\", date: \"2026-01-01\", author: \"Taro\", description: \"First\"), ),\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("  abstract-text: \"say \\\"hi\\\" \\\\ there\",\n"),
+            "{out}"
+        );
+        assert!(out.contains("  index-terms: (\"a\", \"b\", ),\n"), "{out}");
+        assert!(out.contains("  bibliography: \"refs.bib\",\n"), "{out}");
+        assert!(out.contains("  logo: \"logo.png\",\n"), "{out}");
+        assert!(
+            out.contains("  style: (accent-color: \"#ff0000\", table-header-fill: \"#eeeeee\"),\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn preamble_renders_an_empty_style_as_an_empty_dictionary() {
+        let meta = CoverMeta {
+            style: Some(StyleOverrides::default()),
+            ..CoverMeta::default()
+        };
+        let out = render_preamble("/t.typ", &meta, &FontSelection::default());
+        assert!(out.contains("  style: (:),\n"), "{out}");
+    }
+
+    #[test]
+    fn preamble_renders_each_author_variant() {
+        let render = |author| {
+            render_preamble(
+                "/t.typ",
+                &CoverMeta {
+                    author: Some(author),
+                    ..CoverMeta::default()
+                },
+                &FontSelection::default(),
+            )
+        };
+        assert!(render(AuthorField::Single("A".into())).contains("  author: \"A\",\n"));
+        assert!(
+            render(AuthorField::SimpleList(vec!["A".into(), "B".into()]))
+                .contains("  author: (\"A\", \"B\", ),\n")
+        );
+        let detailed = render(AuthorField::Detailed(vec![AuthorInfo {
+            name: "A".into(),
+            affiliation: None,
+            email: Some("a@x".into()),
+        }]));
+        assert!(
+            detailed.contains("  author: ((name: \"A\", affiliation: none, email: \"a@x\"), ),\n"),
+            "{detailed}"
+        );
+    }
+
+    #[test]
+    fn has_rest_sink_looks_only_at_the_conf_signature() {
+        assert!(has_rest_sink("#let conf(title: none, ..rest, doc) = doc"));
+        assert!(has_rest_sink(
+            "#let conf(\n  title: none,\n  ..args,\n  doc,\n) = doc"
+        ));
+        assert!(!has_rest_sink("#let conf(title: none, doc) = doc"));
+        assert!(!has_rest_sink(
+            "// ..rest\n#let conf(title: none, doc) = doc"
+        ));
+        assert!(!has_rest_sink(
+            "#let conf(title: \"..x)\", doc) = { let (a, ..rest) = (1, 2); doc }"
+        ));
+        assert!(!has_rest_sink("no conf here ..rest"));
+        for t in BuiltinTemplate::ALL {
+            assert!(has_rest_sink(t.source()), "{}", t.file_name());
+        }
+    }
+
+    #[test]
+    fn has_rest_sink_ignores_comments_inside_the_signature() {
+        assert!(!has_rest_sink(
+            "#let conf(\n  title: none, // ..rest is not here\n  doc,\n) = doc"
+        ));
+        assert!(!has_rest_sink(
+            "#let conf(title: none, /* ..rest */ doc) = doc"
+        ));
+        assert!(!has_rest_sink(
+            "#let conf(title: none, /* a /* ..rest */ ..more */ doc) = doc"
+        ));
+        assert!(has_rest_sink(
+            "#let conf(\n  // note )\n  title: none,\n  ..rest,\n  doc,\n) = doc"
+        ));
+        assert!(has_rest_sink(
+            "#let conf(title: none, /* ) */ ..rest, doc) = doc"
+        ));
+        assert!(has_rest_sink(
+            "#let conf(title: \"// not a comment\", ..rest, doc) = doc"
+        ));
+    }
+
+    #[test]
+    fn has_rest_sink_accepts_an_anonymous_sink() {
+        assert!(has_rest_sink("#let conf(title: none, .., doc) = doc"));
+        assert!(has_rest_sink("#let conf(title: none, ..) = doc"));
+        assert!(has_rest_sink("#let conf(title: none, .. , doc) = doc"));
+    }
+
+    #[test]
+    fn has_rest_sink_ignores_sinks_nested_in_default_values() {
+        assert!(!has_rest_sink("#let conf(a: (..x), doc) = doc"));
+        assert!(!has_rest_sink("#let conf(a: (..), doc) = doc"));
+        assert!(!has_rest_sink("#let conf(a: ((..x)), doc) = doc"));
+    }
+
+    #[test]
+    fn restrict_to_template_keeps_everything_for_a_rest_template() {
+        let meta = full_meta();
+        let with_rest = "#let conf(title: none, ..rest, doc) = doc";
+        assert_eq!(meta.clone().restrict_to_template(with_rest), meta);
+    }
+
+    #[test]
+    fn restrict_to_template_drops_extended_fields_the_template_does_not_declare() {
+        let meta = CoverMeta {
+            doc_id: Some("D".into()),
+            ..full_meta()
+        };
+        let legacy = "#let conf(title: none, author: none, features: none, doc) = doc";
+        let kept = meta.clone().restrict_to_template(legacy);
+        assert_eq!(kept.author, meta.author);
+        assert_eq!(kept.features, meta.features);
+        assert_eq!(kept.doc_id, None);
+        assert_eq!(kept.applications, None);
+        assert_eq!(kept.approvers, None);
+        assert_eq!(kept.revision_history, None);
+        assert_eq!(kept.abstract_text, None);
+        assert_eq!(kept.index_terms, None);
+        assert_eq!(kept.bibliography, None);
+        assert_eq!(kept.logo, None);
+        assert_eq!(kept.style, None);
+    }
+
+    #[test]
+    fn template_preamble_omits_undeclared_extended_keys_without_a_rest_sink() {
+        let legacy = "#let conf(title: none, features: none, doc) = doc";
+        let meta = full_meta().restrict_to_template(legacy);
+        let out = render_preamble_for_template("/t.typ", &meta, &FontSelection::default(), legacy);
+        assert!(
+            out.contains("  features: (\"Fast\", \"Small\", ),\n"),
+            "{out}"
+        );
+        for key in [
+            "applications",
+            "approvers",
+            "revision-history",
+            "abstract-text",
+            "index-terms",
+            "bibliography",
+            "logo",
+            "style",
+        ] {
+            assert!(!out.contains(&format!("  {key}:")), "{key}: {out}");
+        }
+    }
+
+    #[test]
+    fn template_preamble_passes_every_extended_key_to_a_rest_template() {
+        let with_rest = "#let conf(title: none, ..rest, doc) = doc";
+        let out = render_preamble_for_template(
+            "/t.typ",
+            &CoverMeta::default(),
+            &FontSelection::default(),
+            with_rest,
+        );
+        for key in ["features", "approvers", "style", "logo", "bibliography"] {
+            assert!(out.contains(&format!("  {key}: none,\n")), "{key}: {out}");
+        }
+        assert_eq!(
+            out,
+            render_preamble("/t.typ", &CoverMeta::default(), &FontSelection::default())
+        );
+    }
+
+    #[test]
+    fn extended_values_cannot_break_out_of_the_preamble() {
+        let meta = CoverMeta {
+            abstract_text: Some("x\"); #panic(\"pwn".into()),
+            features: Some(vec!["a\"], x: (\"".into()]),
+            ..CoverMeta::default()
+        };
+        let out = render_preamble("/t.typ", &meta, &FontSelection::default());
+        assert!(
+            out.contains(r#"abstract-text: "x\"); #panic(\"pwn","#),
+            "{out}"
+        );
+        assert!(out.contains(r#"features: ("a\"], x: (\"", ),"#), "{out}");
+    }
+
+    #[test]
+    fn builtin_conf_declares_every_extended_parameter_and_a_rest_sink() {
+        for t in BuiltinTemplate::ALL {
+            let src = t.source();
+            for param in [
+                "features:",
+                "applications:",
+                "approvers:",
+                "revision-history:",
+                "abstract-text:",
+                "index-terms:",
+                "bibliography:",
+                "logo:",
+                "style:",
+            ] {
+                assert!(src.contains(param), "{} lacks {param}", t.file_name());
+            }
+        }
+    }
+
+    #[test]
+    fn default_template_defines_the_shared_components() {
+        let src = BuiltinTemplate::Default.source();
+        for def in [
+            "#let approval-table(",
+            "#let revision-history-table(",
+            "#let author-block(",
+            "#let features-list(",
+            "#let abstract-block(",
+            "#let index-terms-block(",
+            "#let param-table-style(",
+        ] {
+            assert!(src.contains(def), "default.typ lacks {def}");
+        }
+    }
+
+    // --- P4: report improvements and the design template ---
+
+    #[test]
+    fn design_is_a_registered_builtin_template() {
+        assert_eq!(BuiltinTemplate::ALL.len(), 6);
+        assert!(BuiltinTemplate::ALL.contains(&BuiltinTemplate::Design));
+        assert_eq!(BuiltinTemplate::Design.name(), "design");
+        assert_eq!(BuiltinTemplate::Design.file_name(), "design.typ");
+        assert!(BuiltinTemplate::Design.source().contains("#let conf("));
+    }
+
+    #[test]
+    fn ensure_extracts_design_typ() {
+        let h = dir();
+        let created = ensure_templates(h.path()).unwrap();
+        assert!(created.contains(&h.path().join("design.typ")));
+        let r = prepare_template(h.path(), h.path(), Some("design")).unwrap();
+        assert!(r.in_templates_dir);
+        assert!(r.path.ends_with("design.typ"));
+    }
+
+    fn typst_fn_body<'a>(src: &'a str, header: &str) -> &'a str {
+        let rest = src
+            .split(header)
+            .nth(1)
+            .unwrap_or_else(|| panic!("no {header}"));
+        rest.split("\n#let ").next().unwrap()
+    }
+
+    #[test]
+    fn design_template_has_approval_revision_header_and_footer_parts() {
+        let src = BuiltinTemplate::Design.source();
+        for needle in [
+            "#let design-cover(",
+            "#let design-header(",
+            "#let design-footer(",
+            "approval-table(",
+            "revision-history-table(",
+            "\"作成\"",
+            "\"確認\"",
+            "\"承認\"",
+            "counter(page).final()",
+            "set heading(numbering: \"1.1.1.1\"",
+            "toc-depth: 4",
+        ] {
+            assert!(src.contains(needle), "design.typ lacks {needle}");
+        }
+        let header = typst_fn_body(src, "#let design-header(");
+        assert!(header.contains("doc-id"));
+        assert!(header.contains("title"));
+        assert!(header.contains("counter(page)"));
+        let footer = typst_fn_body(src, "#let design-footer(");
+        assert!(footer.contains("version"));
+        assert!(footer.contains("date"));
+    }
+
+    #[test]
+    fn design_numbers_the_page_after_the_cover_from_one_in_its_header() {
+        let src = BuiltinTemplate::Design.source();
+        assert!(typst_fn_body(src, "#let design-cover(").contains("counter(page).update(0)"));
+        assert!(!src.contains("counter(page).update(1)"));
+    }
+
+    #[test]
+    fn design_places_the_revision_history_between_cover_and_toc() {
+        let src = BuiltinTemplate::Design.source();
+        let conf = src.split("#let conf(").nth(1).unwrap();
+        let cover = conf.find("design-cover(").unwrap();
+        let revision = conf.find("revision-history-table(").unwrap();
+        let toc = conf.find("toc-page(").unwrap();
+        assert!(cover < revision && revision < toc);
+    }
+
+    #[test]
+    fn report_has_doc_id_header_table_stripes_and_figure_captions() {
+        let src = BuiltinTemplate::Report.source();
+        for needle in [
+            "#let report-header(",
+            "#let figure-caption(",
+            "show figure.caption",
+            "logo-image(logo)",
+        ] {
+            assert!(src.contains(needle), "report.typ lacks {needle}");
+        }
+        assert!(typst_fn_body(src, "#let report-header(").contains("doc-id"));
+        let caption = typst_fn_body(src, "#let figure-caption(");
+        assert!(caption.contains("strong["));
+        assert!(caption.contains("emph("));
+        let conf = src.split("#let conf(").nth(1).unwrap();
+        assert!(
+            !conf.contains("fill: if has-table-style(style)"),
+            "report tables are always striped"
+        );
+    }
+}
+
+#[cfg(test)]
+mod datasheet_and_paper_tests {
+    use super::*;
+
+    const NEW: [BuiltinTemplate; 2] = [BuiltinTemplate::Datasheet, BuiltinTemplate::Paper];
+
+    #[test]
+    fn datasheet_and_paper_are_registered_builtin_templates() {
+        for (t, name) in [
+            (BuiltinTemplate::Datasheet, "datasheet"),
+            (BuiltinTemplate::Paper, "paper"),
+        ] {
+            assert!(BuiltinTemplate::ALL.contains(&t), "{name}");
+            assert_eq!(t.name(), name);
+            assert_eq!(t.file_name(), format!("{name}.typ"));
+            assert!(t.source().contains("#let conf("), "{name}");
+        }
+    }
+
+    #[test]
+    fn datasheet_and_paper_are_extracted_by_ensure_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = ensure_templates(dir.path()).unwrap();
+        for t in NEW {
+            assert!(created.contains(&dir.path().join(t.file_name())), "{t:?}");
+        }
+        assert!(list_templates(dir.path()).contains(&"datasheet".to_owned()));
+        assert!(list_templates(dir.path()).contains(&"paper".to_owned()));
+    }
+
+    #[test]
+    fn datasheet_and_paper_import_the_shared_components_from_default() {
+        for t in NEW {
+            let src = t.source();
+            let import = src
+                .split("#import \"default.typ\":")
+                .nth(1)
+                .and_then(|r| r.split(')').next())
+                .unwrap_or_else(|| panic!("{} has no default.typ import", t.file_name()));
+            assert!(import.contains("author-block"), "{}", t.file_name());
+            assert!(import.contains("approval-table"), "{}", t.file_name());
+            assert!(
+                import.contains("revision-history-table"),
+                "{}",
+                t.file_name()
+            );
+            assert!(import.contains("features-list"), "{}", t.file_name());
+        }
+    }
+
+    #[test]
+    fn datasheet_and_paper_declare_every_front_matter_key_and_a_rest_sink() {
+        for t in NEW {
+            assert!(has_rest_sink(t.source()), "{}", t.file_name());
+            let meta = CoverMeta {
+                title: "T".into(),
+                doc_id: Some("D".into()),
+                features: Some(vec!["f".into()]),
+                bibliography: Some("b.bib".into()),
+                ..CoverMeta::default()
+            };
+            assert_eq!(meta.clone().restrict_to_template(t.source()), meta);
+            for key in [
+                "subtitle",
+                "author",
+                "date",
+                "organization",
+                "doc-id",
+                "version",
+                "status",
+                "documents",
+                "features",
+                "applications",
+                "approvers",
+                "revision-history",
+                "abstract-text",
+                "index-terms",
+                "bibliography",
+                "logo",
+                "style",
+                "lang",
+                "paper",
+                "show-cover",
+                "show-toc",
+                "toc-depth",
+            ] {
+                assert!(
+                    declares_param(t.source(), key),
+                    "{} lacks {key}",
+                    t.file_name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn datasheet_lays_out_two_columns_with_full_width_parent_scope_tables() {
+        let src = BuiltinTemplate::Datasheet.source();
+        for needle in [
+            "columns: 2",
+            "scope: \"parent\"",
+            "float: true",
+            "#let datasheet-cover(",
+            "param-table-style(",
+            "counter(page).final()",
+        ] {
+            assert!(src.contains(needle), "datasheet.typ lacks {needle}");
+        }
+    }
+
+    #[test]
+    fn paper_lays_out_two_columns_with_a_twelve_point_gutter_and_roman_headings() {
+        let src = BuiltinTemplate::Paper.source();
+        for needle in [
+            "columns: 2",
+            "column-gutter = 12pt",
+            "set columns(gutter: column-gutter)",
+            "scope: \"parent\"",
+            "lang == \"en\"",
+            "\"I.\"",
+            "\"A.\"",
+            "Fig.",
+            "TABLE",
+        ] {
+            assert!(src.contains(needle), "paper.typ lacks {needle}");
+        }
     }
 }

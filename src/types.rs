@@ -52,6 +52,10 @@ pub enum PdfWarningCode {
     /// parameter it does not declare), so that part of the output is left out
     /// (for example the bundle cover's document list).
     TemplateOutdated,
+    /// The selected template's `conf` has no `..rest` argument sink (diagnostic
+    /// `W_DOC_007`), so front matter keys added after the template was written
+    /// are not passed to it and are ignored.
+    TemplateNoRest,
     /// The requirement meta blocks of an enriched export could not be built
     /// (the data failed to load), so the export is plain.
     EnrichUnavailable,

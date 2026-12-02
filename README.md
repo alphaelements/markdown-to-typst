@@ -146,9 +146,18 @@ callback returns is converted as is.
 
 ## Templates
 
-Three templates are built in: `default` (cover, table of contents, running
-header, page numbers), `report` (serif body, a new page per chapter) and
-`spec` (document-info table on the cover, deeper heading numbering). The first
+Six templates are built in: `default` (cover, table of contents, running
+header, page numbers), `report` (serif body, logo on the cover, document id in
+the header, striped tables, bold "Fig. N" captions, a new page per chapter),
+`spec` (document-info table on the cover, deeper heading numbering) and
+`design` (document-info table and three approval boxes on the cover, revision
+history before the contents, document id / title / page N of M header, version
+and date footer, headings numbered 1.1.1.1), `datasheet` (single-column cover
+with Features and Applications side by side, two-column body, tables spanning
+both columns, page N / M header, revision history on a last page) and `paper`
+(IEEE-style two columns with a full-width title, authors, abstract and index
+terms; Roman-numeral headings with `lang: "en"`, plain numbering and Japanese
+labels otherwise). The first
 export writes whichever of them is missing into `template_dir`.
 
 - **Existing files are never overwritten.** Edit `<template_dir>/default.typ`
@@ -160,12 +169,19 @@ export writes whichever of them is missing into `template_dir`.
 - A template defines `conf(title: ..., author: ..., body)`; the generated file
   starts with `#import "<template>": conf` and `#show: conf.with(...)`, then the
   converted body. Cover fields (`subtitle`, `author`, `date`, `doc-id`,
-  `version`, `status`, `organization`) are passed from `CoverMeta`; fields a
-  customised template does not declare are dropped instead of failing the
-  compile.
-- `report.typ` and `spec.typ` import the cover, table of contents, header and
-  footer from `default.typ`; define a function of the same name in them to
-  override one.
+  `version`, `status`, `organization`) and the extended keys (`features`,
+  `applications`, `approvers`, `revision-history`, `abstract-text`,
+  `index-terms`, `bibliography`, `logo`, `style`) are passed from `CoverMeta`;
+  `author` may be a name, a list of names or a list of
+  `{name, affiliation, email}`. A `conf` with a `..rest` argument sink receives
+  every key. For a customised template without one, fields it does not declare
+  are dropped instead of failing the compile, and a `TemplateNoRest` warning
+  (`W_DOC_007`) says newer keys are ignored.
+- `report.typ` and `spec.typ` import the cover, table of contents, header,
+  footer and shared components (`approval-table`, `revision-history-table`,
+  `author-block`, `features-list`, `abstract-block`, `index-terms-block`,
+  `param-table-style`) from `default.typ`; define a function of the same name
+  in them to override one.
 
 ## Mermaid diagrams
 
