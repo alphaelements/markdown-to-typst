@@ -67,9 +67,10 @@ use crate::deps::{self, Tool, ToolStatus, Version};
 pub use crate::mermaid::MMDC_TIMEOUT;
 use crate::mermaid::{convert_mermaid_blocks_with, mermaid_cache_dir, MermaidWarning};
 use crate::template::{
-    atomic_write, detect_fonts, prepare_template, render_preamble, typst_import_path, CoverMeta,
+    atomic_write, detect_fonts_with_extra, prepare_template, render_preamble, typst_import_path,
+    CoverMeta, FontOverride,
 };
-use crate::types::{PdfWarning, PdfWarningCode};
+use crate::types::{FontData, PdfWarning, PdfWarningCode};
 
 /// Longest a single `typst compile` may run. Generous because the first run
 /// may build the font cache, but bounded so an offline package fetch (a
@@ -141,6 +142,13 @@ pub struct PipelineConfig<'a> {
     pub mmdc_timeout: Duration,
     /// Longest the Typst compile may run.
     pub compile_timeout: Duration,
+    /// Font files to compile with on top of the fonts Typst finds itself,
+    /// for example a bundled Japanese font. Only a `bundled-typst` build uses
+    /// them; the external Typst CLI cannot load in-memory fonts.
+    pub extra_fonts: Vec<FontData>,
+    /// Families that take the place of the detected sans and serif fonts in
+    /// the generated `conf.with(...)` call.
+    pub font_override: FontOverride,
 }
 
 impl<'a> PipelineConfig<'a> {
@@ -158,6 +166,8 @@ impl<'a> PipelineConfig<'a> {
     /// let config = PipelineConfig::new(root, &templates, &build, &build);
     /// assert!(config.template.is_none());
     /// assert!(config.preamble_extra.is_empty());
+    /// assert!(config.extra_fonts.is_empty());
+    /// assert_eq!(config.font_override.sans, None);
     /// ```
     pub fn new(
         project_root: &'a Path,
@@ -176,6 +186,8 @@ impl<'a> PipelineConfig<'a> {
             preamble_extra: String::new(),
             mmdc_timeout: MMDC_TIMEOUT,
             compile_timeout: TYPST_COMPILE_TIMEOUT,
+            extra_fonts: Vec::new(),
+            font_override: FontOverride::default(),
         }
     }
 }
@@ -465,7 +477,8 @@ impl<'a> Pipeline<'a> {
         let template = prepare_template(config.template_dir, config.project_root, config.template)?;
         let import_path = typst_import_path(config.project_root, &template.path)?;
 
-        let fonts = detect_fonts(tools.typst)?;
+        let fonts = detect_fonts_with_extra(tools.typst, &config.extra_fonts)?
+            .with_override(&config.font_override);
         if let Some(message) = fonts.missing_warning() {
             warnings.push(PdfWarning::new(
                 PdfWarningCode::JapaneseFontMissing,
@@ -550,6 +563,7 @@ impl<'a> Pipeline<'a> {
             &typ_path,
             &pdf_path,
             config.compile_timeout,
+            &config.extra_fonts,
         )?;
 
         // Explicit so a cleanup failure is not silently lost; the PDF is
@@ -721,6 +735,7 @@ fn compile(
     input: &Path,
     output: &Path,
     timeout: Duration,
+    extra_fonts: &[FontData],
 ) -> Result<()> {
     let source = std::fs::read_to_string(input)
         .with_context(|| format!("Failed to read {}", input.display()))?;
@@ -728,6 +743,14 @@ fn compile(
     // the same directory they did for the CLI.
     let main_path = typst_import_path(root, input)?;
     let root = root.to_path_buf();
+    // Built here so a bad font file fails the export before the compiler
+    // thread starts, and so an export without extra fonts keeps using the
+    // process-wide store.
+    let store = if extra_fonts.is_empty() {
+        None
+    } else {
+        Some(crate::bundled::font_store_with_extra(extra_fonts)?)
+    };
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -736,7 +759,13 @@ fn compile(
         .spawn(move || {
             // The receiver is gone only after a timeout, when nobody wants
             // the result any more.
-            let _ = tx.send(crate::bundled::compile_pdf(&source, &main_path, &root));
+            let result = match &store {
+                Some(store) => {
+                    crate::bundled::compile_pdf_with_fonts(&source, &main_path, &root, store)
+                }
+                None => crate::bundled::compile_pdf(&source, &main_path, &root),
+            };
+            let _ = tx.send(result);
         })
         .context("Failed to start the Typst compiler thread")?;
     let pdf = match rx.recv_timeout(timeout) {
@@ -768,6 +797,7 @@ fn compile(
     input: &Path,
     output: &Path,
     timeout: Duration,
+    _extra_fonts: &[FontData],
 ) -> Result<()> {
     let mut child = Command::new(typst)
         .arg("compile")

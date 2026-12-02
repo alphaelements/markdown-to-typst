@@ -118,9 +118,50 @@ pub struct ConversionResult {
     pub warnings: Vec<PdfWarning>,
 }
 
+/// A font file handed to the PDF pipeline by the caller, on top of the fonts
+/// Typst finds on its own.
+///
+/// Only a `bundled-typst` build compiles with these fonts; the external Typst
+/// CLI cannot be given in-memory fonts and ignores them.
+///
+/// # Examples
+///
+/// ```
+/// use markdown_to_typst::types::FontData;
+///
+/// let font = FontData::new("NotoSansJP-Regular.otf", vec![0, 1, 2]);
+/// assert_eq!(font.name, "NotoSansJP-Regular.otf");
+/// assert_eq!(font.bytes.len(), 3);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontData {
+    /// Label for diagnostics, normally the font's file name.
+    pub name: String,
+    /// The raw `.ttf` / `.otf` / `.ttc` file contents.
+    pub bytes: Vec<u8>,
+}
+
+impl FontData {
+    /// A font file read into memory.
+    pub fn new(name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            name: name.into(),
+            bytes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_data_keeps_its_name_and_bytes() {
+        let font = FontData::new("a.otf", vec![1, 2, 3]);
+        assert_eq!(font.name, "a.otf");
+        assert_eq!(font.bytes, [1, 2, 3]);
+        assert_eq!(font.clone(), font);
+    }
 
     #[test]
     fn warning_serializes_with_snake_case_code_and_optional_detail() {

@@ -11,8 +11,9 @@
 //! the Latin / math / monospace fonts the CLI embeds as well — without a math
 //! font an equation in a passthrough block cannot compile. No CJK font is
 //! embedded: a missing Japanese font stays a warning
-//! ([`crate::template::FontSelection`]). All of them are read once per process
-//! into a [`FontStore`] that font detection and every compile share.
+//! ([`crate::template::FontSelection`]) unless the caller supplies one through
+//! [`font_store_with_extra`]. All of them are read once per process into a
+//! [`FontStore`] that font detection and every compile share.
 //!
 //! Packages (`@preview/...`) are not available: there is no downloader in this
 //! build, so a passthrough block importing one fails to compile.
@@ -22,7 +23,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use typst::diag::{Severity, SourceDiagnostic, Warned};
 use typst::foundations::Bytes;
 use typst::text::{Font, FontBook};
@@ -32,6 +33,7 @@ use typst_kit::fonts::FontPath;
 use typst_layout::PagedDocument;
 
 use crate::deps::Version;
+use crate::types::FontData;
 
 /// Environment variable listing extra font directories; the Typst CLI reads
 /// the same one, so existing setups keep working.
@@ -119,6 +121,7 @@ impl FontSources {
 /// let families = font_store().families();
 /// println!("{} font families", families.len());
 /// ```
+#[derive(Debug)]
 pub struct FontStore {
     fonts: Vec<Font>,
     book: FontBook,
@@ -139,11 +142,29 @@ impl FontStore {
         }
         fonts.extend(load_faces(faces));
 
+        Self::from_fonts(fonts)
+    }
+
+    fn from_fonts(fonts: Vec<Font>) -> Self {
         let mut book = FontBook::new();
         for font in &fonts {
             book.push(font.info().clone());
         }
         Self { fonts, book }
+    }
+
+    /// `base` followed by every face of the `extra` font files. Font data is
+    /// reference counted, so the base fonts are not copied.
+    fn extended(base: &[Font], extra: &[FontData]) -> Result<Self> {
+        let mut fonts = base.to_vec();
+        for data in extra {
+            let before = fonts.len();
+            fonts.extend(Font::iter(Bytes::new(data.bytes.clone())));
+            if fonts.len() == before {
+                bail!("The font file {} is not a valid font", data.name);
+            }
+        }
+        Ok(Self::from_fonts(fonts))
     }
 
     /// The loaded fonts, in the order of [`FontStore::book`].
@@ -223,6 +244,28 @@ pub fn font_store() -> &'static FontStore {
     })
 }
 
+/// A new store holding everything [`font_store`] holds plus the faces of the
+/// `extra` font files (for example a bundled Japanese font).
+///
+/// Unlike [`font_store`] the result is not shared or cached: every call builds
+/// one, so keep it for the duration of an export. An `extra` entry that is not
+/// a font file is an error naming it.
+///
+/// # Examples
+///
+/// ```no_run
+/// use markdown_to_typst::bundled::font_store_with_extra;
+/// use markdown_to_typst::types::FontData;
+///
+/// let bytes = std::fs::read("NotoSansJP-Regular.otf")?;
+/// let store = font_store_with_extra(&[FontData::new("NotoSansJP-Regular.otf", bytes)])?;
+/// assert!(store.families().iter().any(|f| f == "Noto Sans JP"));
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn font_store_with_extra(extra: &[FontData]) -> Result<FontStore> {
+    FontStore::extended(font_store().fonts(), extra)
+}
+
 /// Every font family the compiler can see (system fonts, `TYPST_FONT_PATHS`
 /// and the embedded fonts), sorted and de-duplicated. Replaces parsing
 /// `typst fonts`.
@@ -236,6 +279,19 @@ pub fn font_store() -> &'static FontStore {
 /// ```
 pub fn font_families() -> Result<Vec<String>> {
     Ok(font_store().families())
+}
+
+/// [`font_families`] with the families of the `extra` font files added.
+///
+/// # Examples
+///
+/// ```no_run
+/// let families = markdown_to_typst::bundled::font_families_with_extra(&[])?;
+/// println!("{families:?}");
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn font_families_with_extra(extra: &[FontData]) -> Result<Vec<String>> {
+    Ok(font_store_with_extra(extra)?.families())
 }
 
 /// Compiles `source` — the main file, living at the root-absolute path
@@ -255,9 +311,32 @@ pub fn font_families() -> Result<Vec<String>> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn compile_pdf(source: &str, main_path: &str, root: &Path) -> Result<Vec<u8>> {
+    compile_pdf_with_fonts(source, main_path, root, font_store())
+}
+
+/// [`compile_pdf`] with the fonts of `store` instead of the process-wide one,
+/// for example a [`font_store_with_extra`] store.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use markdown_to_typst::bundled::{compile_pdf_with_fonts, font_store_with_extra};
+///
+/// let store = font_store_with_extra(&[])?;
+/// let pdf = compile_pdf_with_fonts("= Hi\n", "/build/hi.typ", Path::new("/project"), &store)?;
+/// assert!(pdf.starts_with(b"%PDF"));
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn compile_pdf_with_fonts(
+    source: &str,
+    main_path: &str,
+    root: &Path,
+    store: &FontStore,
+) -> Result<Vec<u8>> {
     let engine = TypstEngine::builder()
         .main_file((main_path, source))
-        .fonts(font_store().fonts().iter().cloned())
+        .fonts(store.fonts().iter().cloned())
         .with_file_system_resolver(root)
         .build();
     let compiled = engine
@@ -502,6 +581,89 @@ mod tests {
             .to_string();
         assert!(err.contains("error: unknown variable"), "{err}");
         assert!(err.contains("at /main.typ:3:2"), "{err}");
+    }
+
+    /// A real font file for the extra-fonts API: the first embedded font.
+    fn embedded_font_data() -> (FontData, String) {
+        let (font, _) = typst_kit::fonts::embedded().next().unwrap();
+        let family = font.info().family.clone();
+        (FontData::new("embedded.otf", font.data().to_vec()), family)
+    }
+
+    fn only_extra(extra: &[FontData]) -> Result<FontStore> {
+        FontStore::extended(&[], extra)
+    }
+
+    #[test]
+    fn extra_fonts_are_added_to_the_store() {
+        let (data, family) = embedded_font_data();
+        let store = only_extra(std::slice::from_ref(&data)).unwrap();
+        assert_eq!(store.families(), vec![family]);
+        assert!(!store.fonts().is_empty());
+        for (index, font) in store.fonts().iter().enumerate() {
+            assert_eq!(store.book().info(index), Some(font.info()));
+        }
+    }
+
+    #[test]
+    fn no_extra_fonts_leave_the_global_store_unchanged() {
+        let store = font_store_with_extra(&[]).unwrap();
+        assert_eq!(store.families(), font_store().families());
+        assert_eq!(store.fonts().len(), font_store().fonts().len());
+    }
+
+    #[test]
+    fn font_store_with_extra_keeps_the_global_fonts_and_appends_the_extra_ones() {
+        let (data, family) = embedded_font_data();
+        let store = font_store_with_extra(std::slice::from_ref(&data)).unwrap();
+        assert!(store.fonts().len() > font_store().fonts().len());
+        assert!(store.families().contains(&family));
+        for family in font_store().families() {
+            assert!(store.families().contains(&family), "{family} was lost");
+        }
+    }
+
+    #[test]
+    fn font_store_with_extra_builds_a_fresh_store_every_call() {
+        let a = font_store_with_extra(&[]).unwrap();
+        let b = font_store_with_extra(&[]).unwrap();
+        assert!(!std::ptr::eq(&a, &b));
+        assert!(!std::ptr::eq(&a, font_store()));
+    }
+
+    #[test]
+    fn invalid_font_bytes_are_an_error_naming_the_font() {
+        let bad = FontData::new("broken.otf", b"not a font".to_vec());
+        let err = font_store_with_extra(&[bad]).unwrap_err().to_string();
+        assert!(err.contains("broken.otf"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_font_file_is_an_error() {
+        let err = only_extra(&[FontData::new("empty.ttf", Vec::new())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty.ttf"), "{err}");
+    }
+
+    #[test]
+    fn font_families_with_extra_lists_the_extra_family() {
+        let (data, family) = embedded_font_data();
+        let families = font_families_with_extra(std::slice::from_ref(&data)).unwrap();
+        assert!(families.contains(&family));
+        let mut sorted = families.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(families, sorted);
+    }
+
+    #[test]
+    fn compile_pdf_with_fonts_uses_the_given_store() {
+        let (data, _) = embedded_font_data();
+        let store = font_store_with_extra(&[data]).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let pdf = compile_pdf_with_fonts("= Hello", MAIN, root.path(), &store).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 
     #[test]

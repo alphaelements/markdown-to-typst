@@ -56,6 +56,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 
+use crate::types::FontData;
+
 /// File extension of Typst sources.
 const TYPST_EXT: &str = "typ";
 
@@ -433,7 +435,42 @@ pub struct FontSelection {
     pub serif: Vec<String>,
 }
 
+/// Families a caller chose for a document, taking the place of the detected
+/// ones. A `None` field keeps the detected families.
+///
+/// # Examples
+///
+/// ```
+/// use markdown_to_typst::template::{FontOverride, FontSelection};
+///
+/// let fonts = FontSelection::default().with_override(&FontOverride {
+///     sans: Some("Arial".into()),
+///     serif: None,
+/// });
+/// assert_eq!(fonts.sans, ["Arial"]);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontOverride {
+    /// Sans-serif family replacing the detected list.
+    pub sans: Option<String>,
+    /// Serif family replacing the detected list.
+    pub serif: Option<String>,
+}
+
 impl FontSelection {
+    /// This selection with the families named in `choice` in place of the
+    /// detected ones.
+    #[must_use]
+    pub fn with_override(mut self, choice: &FontOverride) -> Self {
+        if let Some(sans) = &choice.sans {
+            self.sans = vec![sans.clone()];
+        }
+        if let Some(serif) = &choice.serif {
+            self.serif = vec![serif.clone()];
+        }
+        self
+    }
+
     /// `true` when no Japanese font was found at all.
     pub fn is_empty(&self) -> bool {
         self.sans.is_empty() && self.serif.is_empty()
@@ -518,6 +555,11 @@ pub fn parse_typst_fonts(output: &str) -> Vec<String> {
 /// ```
 #[cfg(not(feature = "bundled-typst"))]
 pub fn detect_fonts(typst: &Path) -> Result<FontSelection> {
+    Ok(select_fonts(&typst_font_families(typst)?))
+}
+
+#[cfg(not(feature = "bundled-typst"))]
+fn typst_font_families(typst: &Path) -> Result<Vec<String>> {
     let output = Command::new(typst)
         .arg("fonts")
         .output()
@@ -530,8 +572,7 @@ pub fn detect_fonts(typst: &Path) -> Result<FontSelection> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let families = parse_typst_fonts(&String::from_utf8_lossy(&output.stdout));
-    Ok(select_fonts(&families))
+    Ok(parse_typst_fonts(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Ask the built-in compiler which font families it can see (system fonts,
@@ -552,6 +593,90 @@ pub fn detect_fonts(typst: &Path) -> Result<FontSelection> {
 #[cfg(feature = "bundled-typst")]
 pub fn detect_fonts(_typst: &Path) -> Result<FontSelection> {
     Ok(select_fonts(&crate::bundled::font_families()?))
+}
+
+/// [`detect_fonts`] that also counts the fonts the caller supplies in `extra`
+/// (a `bundled-typst` build adds them to the fonts the compiler sees; the
+/// Typst CLI cannot load in-memory fonts, so there `extra` is ignored).
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use markdown_to_typst::template::detect_fonts_with_extra;
+///
+/// let fonts = detect_fonts_with_extra(Path::new("typst"), &[])?;
+/// println!("{:?}", fonts.sans);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+#[cfg(not(feature = "bundled-typst"))]
+pub fn detect_fonts_with_extra(typst: &Path, _extra: &[FontData]) -> Result<FontSelection> {
+    detect_fonts(typst)
+}
+
+/// Every font family Typst can see, plus those of the fonts in `extra` (a
+/// `bundled-typst` build; the Typst CLI cannot load in-memory fonts, so
+/// there `extra` is ignored).
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use markdown_to_typst::template::detect_font_families_with_extra;
+///
+/// let families = detect_font_families_with_extra(Path::new("typst"), &[])?;
+/// println!("{}", families.len());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+#[cfg(not(feature = "bundled-typst"))]
+pub fn detect_font_families_with_extra(typst: &Path, _extra: &[FontData]) -> Result<Vec<String>> {
+    typst_font_families(typst)
+}
+
+/// Every font family the built-in compiler can see, plus those of the fonts
+/// in `extra`. `typst` is ignored, as in [`detect_fonts`].
+///
+/// # Errors
+///
+/// An `extra` entry that is not a font file.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use markdown_to_typst::template::detect_font_families_with_extra;
+///
+/// let families = detect_font_families_with_extra(Path::new("typst"), &[])?;
+/// println!("{}", families.len());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+#[cfg(feature = "bundled-typst")]
+pub fn detect_font_families_with_extra(_typst: &Path, extra: &[FontData]) -> Result<Vec<String>> {
+    crate::bundled::font_families_with_extra(extra)
+}
+
+/// [`detect_fonts`] that also counts the fonts the caller supplies in `extra`.
+/// `typst` is ignored, as in [`detect_fonts`].
+///
+/// # Errors
+///
+/// An `extra` entry that is not a font file.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+/// use markdown_to_typst::template::detect_fonts_with_extra;
+///
+/// let fonts = detect_fonts_with_extra(Path::new("typst"), &[])?;
+/// println!("{:?}", fonts.sans);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+#[cfg(feature = "bundled-typst")]
+pub fn detect_fonts_with_extra(_typst: &Path, extra: &[FontData]) -> Result<FontSelection> {
+    Ok(select_fonts(&crate::bundled::font_families_with_extra(
+        extra,
+    )?))
 }
 
 // --- Preamble ----------------------------------------------
@@ -1103,6 +1228,79 @@ mod tests {
             parse_typst_fonts(out),
             names(&["DejaVu Sans Mono", "Noto Sans CJK JP", "IPAMincho"])
         );
+    }
+
+    #[test]
+    fn with_override_replaces_only_the_named_families() {
+        let detected = select_fonts(&["Noto Sans CJK JP", "Noto Serif CJK JP"]);
+
+        let sans_only = detected.clone().with_override(&FontOverride {
+            sans: Some("Arial".into()),
+            serif: None,
+        });
+        assert_eq!(sans_only.sans, names(&["Arial"]));
+        assert_eq!(sans_only.serif, names(&["Noto Serif CJK JP"]));
+
+        let serif_only = detected.with_override(&FontOverride {
+            sans: None,
+            serif: Some("Georgia".into()),
+        });
+        assert_eq!(serif_only.sans, names(&["Noto Sans CJK JP"]));
+        assert_eq!(serif_only.serif, names(&["Georgia"]));
+    }
+
+    #[test]
+    fn with_override_default_leaves_the_selection_unchanged() {
+        let detected = select_fonts(&["IPAGothic"]);
+        assert_eq!(
+            detected.clone().with_override(&FontOverride::default()),
+            detected
+        );
+    }
+
+    #[test]
+    fn with_override_fills_an_empty_selection() {
+        let sel = FontSelection::default().with_override(&FontOverride {
+            sans: Some("Arial".into()),
+            serif: None,
+        });
+        assert_eq!(sel.sans, names(&["Arial"]));
+        assert!(sel.serif.is_empty());
+    }
+
+    #[test]
+    fn render_preamble_uses_an_overridden_selection() {
+        let fonts = FontSelection::default().with_override(&FontOverride {
+            sans: Some("Arial".into()),
+            serif: Some("Georgia".into()),
+        });
+        let out = render_preamble("/t.typ", &CoverMeta::default(), &fonts);
+        assert!(out.contains("font-sans: (\"Arial\", ),"), "{out}");
+        assert!(out.contains("font-serif: (\"Georgia\", ),"), "{out}");
+    }
+
+    #[test]
+    fn select_fonts_finds_the_bundled_noto_sans_jp_family() {
+        let sel = select_fonts(&["Libertinus Serif", "Noto Sans JP"]);
+        assert_eq!(sel.sans, names(&["Noto Sans JP"]));
+    }
+
+    #[cfg(feature = "bundled-typst")]
+    #[test]
+    fn detect_fonts_with_extra_matches_detect_fonts_without_extra() {
+        let plain = detect_fonts(Path::new("typst")).unwrap();
+        let with = detect_fonts_with_extra(Path::new("typst"), &[]).unwrap();
+        assert_eq!(plain, with);
+    }
+
+    #[cfg(feature = "bundled-typst")]
+    #[test]
+    fn detect_fonts_with_extra_rejects_a_file_that_is_not_a_font() {
+        let bad = FontData::new("broken.otf", b"nope".to_vec());
+        let err = detect_fonts_with_extra(Path::new("typst"), &[bad])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("broken.otf"), "{err}");
     }
 
     #[cfg(all(unix, not(feature = "bundled-typst")))]

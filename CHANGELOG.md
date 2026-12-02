@@ -5,6 +5,25 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-02
+
+### Added
+
+- `types::FontData` and `PipelineConfig::extra_fonts`: font files supplied by
+  the caller (for example a bundled Japanese font) that a `bundled-typst`
+  build compiles with, on top of the system and embedded fonts. The external
+  Typst CLI ignores them.
+- `bundled::font_store_with_extra`, `bundled::font_families_with_extra` and
+  `bundled::compile_pdf_with_fonts`: the font store with extra fonts, and a
+  compile that takes an explicit store. `font_store()` is unchanged.
+- `template::detect_fonts_with_extra`: `detect_fonts` that also counts the
+  extra fonts.
+- `template::FontOverride`, `FontSelection::with_override` and
+  `PipelineConfig::font_override`: let the caller replace the detected sans
+  and serif families in the generated `conf.with(...)` call.
+- `template::detect_font_families_with_extra`: every family Typst can see,
+  for checking that a requested family is installed.
+
 ## [0.1.0] - 2026-12-01
 
 Initial release, extracted from the PDF export of
