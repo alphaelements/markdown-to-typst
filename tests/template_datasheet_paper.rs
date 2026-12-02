@@ -33,7 +33,9 @@ Body text with a cite and more words so that the columns fill up.
 
 fn typst() -> Option<PathBuf> {
     match deps::detect(Tool::Typst) {
-        ToolStatus::Found { path, .. } => Some(path),
+        ToolStatus::Found { path, .. } if path.as_os_str() != deps::BUNDLED_TYPST_PATH => {
+            Some(path)
+        }
         _ => None,
     }
 }

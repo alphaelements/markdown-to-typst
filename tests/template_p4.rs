@@ -12,7 +12,9 @@ use markdown_to_typst::template::{
 
 fn typst() -> Option<PathBuf> {
     match deps::detect(Tool::Typst) {
-        ToolStatus::Found { path, .. } => Some(path),
+        ToolStatus::Found { path, .. } if path.as_os_str() != deps::BUNDLED_TYPST_PATH => {
+            Some(path)
+        }
         _ => None,
     }
 }

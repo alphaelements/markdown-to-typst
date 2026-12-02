@@ -43,7 +43,9 @@ fn has_samples() -> bool {
 
 fn typst() -> Option<PathBuf> {
     match deps::detect(Tool::Typst) {
-        ToolStatus::Found { path, .. } => Some(path),
+        ToolStatus::Found { path, .. } if path.as_os_str() != deps::BUNDLED_TYPST_PATH => {
+            Some(path)
+        }
         _ => None,
     }
 }
@@ -87,7 +89,10 @@ fn project() -> Project {
     let root = tmp.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     for file in SUPPORT_FILES {
-        std::fs::copy(samples_dir().join(file), root.join(file)).unwrap();
+        let src = samples_dir().join(file);
+        if src.is_file() {
+            std::fs::copy(&src, root.join(file)).unwrap();
+        }
     }
     Project {
         templates: root.join("templates"),
@@ -182,7 +187,9 @@ fn visible_text(typst: &Path, p: &Project, typ: &Path) -> String {
 
 #[test]
 fn the_four_samples_and_their_support_files_exist() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, _) in SAMPLES {
         assert!(!sample_markdown(name).is_empty(), "{name}");
     }
@@ -193,7 +200,9 @@ fn the_four_samples_and_their_support_files_exist() {
 
 #[test]
 fn every_sample_embeds_an_aelm_circuit_and_names_its_template() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, template) in SAMPLES {
         let markdown = sample_markdown(name);
         assert!(
@@ -207,7 +216,9 @@ fn every_sample_embeds_an_aelm_circuit_and_names_its_template() {
 
 #[test]
 fn every_sample_sets_every_extended_front_matter_key() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, _) in SAMPLES {
         let (_, meta) = parse_front_matter(&sample_markdown(name)).unwrap();
         assert!(meta.features.is_some(), "{name}: features");
@@ -223,7 +234,9 @@ fn every_sample_sets_every_extended_front_matter_key() {
 
 #[test]
 fn every_sample_mixes_japanese_and_english() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, _) in SAMPLES {
         let markdown = sample_markdown(name);
         let has_japanese = markdown
@@ -236,7 +249,9 @@ fn every_sample_mixes_japanese_and_english() {
 
 #[test]
 fn the_checked_in_circuit_svg_is_an_svg() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let svg = std::fs::read_to_string(samples_dir().join("circuit.svg")).unwrap();
     assert!(svg.contains("<svg"));
 }
@@ -246,7 +261,9 @@ fn the_checked_in_circuit_svg_is_an_svg() {
 #[test]
 fn each_sample_compiles_with_its_named_template() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, template) in SAMPLES {
         let p = project();
         let export = export_markdown(&p, &typst, &sample_markdown(name))
@@ -273,7 +290,9 @@ fn each_sample_compiles_with_its_named_template() {
 #[test]
 fn an_aelm_reference_is_embedded_as_the_rendered_svg() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, _) in SAMPLES {
         let p = project();
         let export = export_markdown(&p, &typst, &sample_markdown(name)).unwrap();
@@ -314,7 +333,9 @@ fn an_aelm_reference_without_conversion_degrades_with_an_unsupported_warning() {
 #[test]
 fn a_circuit_rendered_by_the_aelm_cli_is_embedded_when_aelm_is_installed() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let Ok(rendered) = Command::new("aelm")
         .arg("--version")
         .output()
@@ -387,7 +408,9 @@ fn an_unknown_template_name_fails_naming_the_available_templates() {
 #[test]
 fn the_unknown_template_error_is_reached_through_front_matter_too() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let p = project();
     let markdown = sample_markdown("report").replace("template: report", "template: nonexistent");
     let err = export_markdown(&p, &typst, &markdown).err().unwrap();
@@ -398,7 +421,9 @@ fn the_unknown_template_error_is_reached_through_front_matter_too() {
 
 #[test]
 fn the_extended_front_matter_keys_parse_into_cover_meta() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let (template, meta) = parse_front_matter(&sample_markdown("design")).unwrap();
     assert_eq!(template.as_deref(), Some("design"));
     assert_eq!(meta.doc_id.as_deref(), Some("BA13918-PWR-ARCH-001"));
@@ -420,7 +445,9 @@ fn the_extended_front_matter_keys_parse_into_cover_meta() {
 
 #[test]
 fn a_detailed_author_list_parses_from_yaml() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let (_, meta) = parse_front_matter(&sample_markdown("paper")).unwrap();
     let Some(AuthorField::Detailed(authors)) = meta.author else {
         panic!("expected detailed authors, got {:?}", meta.author);
@@ -477,7 +504,9 @@ fn report_with_approvers_compiles_and_shows_them() {
 #[test]
 fn every_template_accepts_every_extended_key_from_every_sample() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, _) in SAMPLES {
         let (_, meta) = parse_front_matter(&sample_markdown(name)).unwrap();
         for (target, template) in SAMPLES {
@@ -537,7 +566,9 @@ const LEGACY_TEMPLATE: &str = "#let conf(title: none, subtitle: none, author: no
 #[test]
 fn a_customised_template_without_rest_warns_and_still_compiles() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let p = project();
     std::fs::create_dir_all(&p.templates).unwrap();
     std::fs::write(p.templates.join("legacy.typ"), LEGACY_TEMPLATE).unwrap();
@@ -561,7 +592,9 @@ fn a_customised_template_without_rest_warns_and_still_compiles() {
 #[test]
 fn a_template_with_a_rest_sink_gets_every_key_and_no_warning() {
     let Some(typst) = typst() else { return };
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     let p = project();
     std::fs::create_dir_all(&p.templates).unwrap();
     let modern =
@@ -588,7 +621,9 @@ fn golden_path(name: &str) -> PathBuf {
 
 #[test]
 fn a_golden_pdf_exists_for_each_template() {
-    if !has_samples() { return; }
+    if !has_samples() {
+        return;
+    }
     for (name, _) in SAMPLES {
         assert_is_pdf(&golden_path(name));
     }
