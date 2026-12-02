@@ -6,3 +6,10 @@ Cargo.lock
 *~
 .DS_Store
 Thumbs.db
+.mcp.json
+
+# Sample data and golden PDFs — not for public distribution
+samples/golden/
+samples/*-sample.md
+samples/*.aelm
+samples/*.svg

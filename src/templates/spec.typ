@@ -11,7 +11,11 @@
 // importing it.
 // ============================================================================
 
-#import "default.typ": as-array, default-font-mono, default-font-sans, default-font-serif, page-footer, page-header, toc-page
+#import "default.typ": (
+  accent-color, as-array, author-names, bibliography-section, default-font-mono, default-font-sans,
+  default-font-serif, front-extras, has-table-style, logo-image, page-footer, page-header, style-color,
+  table-header-fill, table-stripe-fill, toc-page,
+)
 
 // The bundle cover's numbered document list. Defined here, not imported from
 // default.typ, so this template still compiles beside an older default.typ.
@@ -31,13 +35,14 @@
   status: none,
   organization: none,
   documents: none,
+  logo: none,
 ) = {
   let rows = ()
   if organization != none { rows += (strong("Organization"), organization) }
   if doc-id != none { rows += (strong("Document ID"), doc-id) }
   if version != none { rows += (strong("Version"), version) }
   if status != none { rows += (strong("Status"), status) }
-  if author != none { rows += (strong("Author"), author) }
+  if author != none { rows += (strong("Author"), author-names(author).join(", ")) }
   if date != none { rows += (strong("Date"), date) }
 
   page(
@@ -46,6 +51,10 @@
     footer: none,
   )[
     #align(center + horizon)[
+      #if logo != none [
+        #logo-image(logo)
+        #v(2em)
+      ]
       #text(size: 26pt, weight: "bold")[#title]
       #if subtitle != none [
         #v(0.8em)
@@ -70,6 +79,15 @@
   status: none,
   organization: none,
   documents: none,
+  features: none,
+  applications: none,
+  approvers: none,
+  revision-history: none,
+  abstract-text: none,
+  index-terms: none,
+  bibliography: none,
+  logo: none,
+  style: none,
   lang: "ja",
   paper: "a4",
   font-sans: default-font-sans,
@@ -78,13 +96,14 @@
   show-cover: true,
   show-toc: true,
   toc-depth: 4,
+  ..rest,
   doc,
 ) = {
   let date = if date == none { datetime.today().display("[year]-[month]-[day]") } else { date }
   let sans = as-array(font-sans)
   let mono = as-array(font-mono) + sans
 
-  set document(title: title, author: if author == none { () } else { author })
+  set document(title: title, author: author-names(author))
 
   set page(
     paper: paper,
@@ -105,11 +124,15 @@
 
   show raw: set text(font: mono, size: 0.9em)
   show raw.where(block: true): block.with(width: 100%, fill: luma(245), inset: 8pt, radius: 3pt)
-  show link: set text(fill: rgb("#1a5fb4"))
+  show link: set text(fill: style-color(style, "accent-color", accent-color))
   set table(
     stroke: 0.5pt + luma(170),
     inset: 6pt,
-    fill: (_, row) => if row == 0 { luma(235) } else { none },
+    fill: (_, row) => if row == 0 {
+      style-color(style, "table-header-fill", table-header-fill)
+    } else if has-table-style(style) and calc.even(row) {
+      style-color(style, "table-stripe-fill", table-stripe-fill)
+    } else { none },
   )
 
   if show-cover {
@@ -123,12 +146,24 @@
       status: status,
       organization: organization,
       documents: documents,
+      logo: logo,
     )
     counter(page).update(1)
   }
   if show-toc {
     toc-page(title: if lang == "ja" { "目次" } else { "Contents" }, depth: toc-depth)
   }
+  front-extras(
+    lang: lang,
+    style: style,
+    features: features,
+    applications: applications,
+    abstract-text: abstract-text,
+    index-terms: index-terms,
+    approvers: approvers,
+    revision-history: revision-history,
+  )
 
   doc
+  bibliography-section(bibliography, lang)
 }
