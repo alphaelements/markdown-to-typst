@@ -1,4 +1,8 @@
 /target
+CLAUDE.md
+/.handoff/
+/.claude/
+/.project-meta/
 # Library crate: consumers resolve their own lockfile.
 Cargo.lock
 *.swp
