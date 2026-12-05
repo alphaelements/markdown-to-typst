@@ -243,7 +243,7 @@ pub fn ensure_templates(template_dir: &Path) -> Result<Vec<PathBuf>> {
 /// use markdown_to_typst::template::prepare_template;
 ///
 /// let dir = tempfile::tempdir()?;
-/// let resolved = prepare_template(dir.path(), dir.path(), Some("report"))?;
+/// let resolved = prepare_template(dir.path(), dir.path(), Some("report"), &[])?;
 /// assert!(resolved.in_templates_dir);
 /// assert!(resolved.path.ends_with("report.typ"));
 /// # let _: &Path = &resolved.path;
@@ -263,9 +263,15 @@ pub struct ResolvedTemplate {
 ///
 /// `spec` is one of:
 /// - `None` - `default.typ`;
-/// - a bare name, with or without `.typ` (`report`, `spec.typ`) - a file in
-///   `template_dir`;
-/// - anything else - a path, absolute or relative to `project_dir`.
+/// - a bare name, with or without `.typ` (`report`, `spec.typ`) - the first
+///   match in `extra_dirs` (searched in order, ahead of the built-ins), else a
+///   file in `template_dir`;
+/// - anything else - a path, absolute or relative to `project_dir`
+///   (`extra_dirs` is ignored).
+///
+/// A template found in `extra_dirs` has `in_templates_dir == false`. An empty
+/// `extra_dirs` gives the plain `template_dir` lookup, and a directory in
+/// `extra_dirs` that does not exist is skipped.
 ///
 /// # Examples
 ///
@@ -273,25 +279,27 @@ pub struct ResolvedTemplate {
 /// use markdown_to_typst::template::prepare_template;
 ///
 /// let dir = tempfile::tempdir()?;
-/// let resolved = prepare_template(dir.path(), dir.path(), None)?;
+/// let resolved = prepare_template(dir.path(), dir.path(), None, &[])?;
 /// assert!(resolved.path.ends_with("default.typ"));
 /// // An unknown name is an error that lists the available templates.
-/// assert!(prepare_template(dir.path(), dir.path(), Some("nope")).is_err());
+/// assert!(prepare_template(dir.path(), dir.path(), Some("nope"), &[]).is_err());
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn prepare_template(
     template_dir: &Path,
     project_dir: &Path,
     spec: Option<&str>,
+    extra_dirs: &[PathBuf],
 ) -> Result<ResolvedTemplate> {
     ensure_templates(template_dir)?;
-    resolve_template(template_dir, project_dir, spec)
+    resolve_template(template_dir, project_dir, spec, extra_dirs)
 }
 
 fn resolve_template(
     template_dir: &Path,
     project_dir: &Path,
     spec: Option<&str>,
+    extra_dirs: &[PathBuf],
 ) -> Result<ResolvedTemplate> {
     let spec = spec.map(str::trim).filter(|s| !s.is_empty());
     let dir = template_dir;
@@ -308,12 +316,27 @@ fn resolve_template(
         } else {
             format!("{spec}.{TYPST_EXT}")
         };
+        if let Some(path) = extra_dirs
+            .iter()
+            .map(|extra| extra.join(&file_name))
+            .find(|candidate| candidate.is_file())
+        {
+            return Ok(ResolvedTemplate {
+                path,
+                in_templates_dir: false,
+            });
+        }
         let path = dir.join(&file_name);
         if !path.is_file() {
+            let searched = extra_dirs
+                .iter()
+                .map(|extra| extra.display().to_string())
+                .chain(std::iter::once(dir.display().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
             bail!(
-                "Template '{spec}' not found in {}. Available templates: {}. \
+                "Template '{spec}' not found in {searched}. Available templates: {}. \
                  Pass a path to use a template stored elsewhere.",
-                dir.display(),
                 list_templates(dir).join(", ")
             );
         }
@@ -1464,7 +1487,7 @@ mod tests {
         fs::create_dir_all(h.path().join("parts")).unwrap();
         fs::write(h.path().join("parts/req-meta.typ"), "#let req-meta() = []").unwrap();
         ensure_templates(h.path()).unwrap();
-        let err = prepare_template(h.path(), h.path(), Some("req-meta")).unwrap_err();
+        let err = prepare_template(h.path(), h.path(), Some("req-meta"), &[]).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("not found"), "{message}");
         assert!(!message.contains("parts"), "{message}");
@@ -1487,7 +1510,7 @@ mod tests {
     fn prepare_without_spec_generates_and_returns_default() {
         let h = dir();
         let project = dir();
-        let r = prepare_template(h.path(), project.path(), None).unwrap();
+        let r = prepare_template(h.path(), project.path(), None, &[]).unwrap();
         assert_eq!(r.path, h.path().join("default.typ"));
         assert!(r.in_templates_dir);
         assert!(r.path.is_file(), "generated on first use");
@@ -1496,7 +1519,7 @@ mod tests {
     #[test]
     fn prepare_blank_spec_is_default() {
         let h = dir();
-        let r = prepare_template(h.path(), h.path(), Some("  ")).unwrap();
+        let r = prepare_template(h.path(), h.path(), Some("  "), &[]).unwrap();
         assert_eq!(r.path, h.path().join("default.typ"));
     }
 
@@ -1504,7 +1527,7 @@ mod tests {
     fn prepare_selects_builtin_by_stem_or_file_name() {
         let h = dir();
         for spec in ["report", "report.typ"] {
-            let r = prepare_template(h.path(), h.path(), Some(spec)).unwrap();
+            let r = prepare_template(h.path(), h.path(), Some(spec), &[]).unwrap();
             assert_eq!(r.path, h.path().join("report.typ"), "{spec}");
             assert!(r.in_templates_dir);
         }
@@ -1515,14 +1538,14 @@ mod tests {
         let h = dir();
         fs::create_dir_all(h.path()).unwrap();
         fs::write(h.path().join("company.typ"), "#let conf(doc) = doc").unwrap();
-        let r = prepare_template(h.path(), h.path(), Some("company")).unwrap();
+        let r = prepare_template(h.path(), h.path(), Some("company"), &[]).unwrap();
         assert_eq!(r.path, h.path().join("company.typ"));
     }
 
     #[test]
     fn prepare_unknown_name_lists_available_templates() {
         let h = dir();
-        let err = prepare_template(h.path(), h.path(), Some("nope"))
+        let err = prepare_template(h.path(), h.path(), Some("nope"), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("'nope'"), "{err}");
@@ -1542,7 +1565,7 @@ mod tests {
             "#let conf(doc) = doc",
         )
         .unwrap();
-        let r = prepare_template(h.path(), project.path(), Some("design/mine.typ")).unwrap();
+        let r = prepare_template(h.path(), project.path(), Some("design/mine.typ"), &[]).unwrap();
         assert_eq!(r.path, project.path().join("design/mine.typ"));
         assert!(!r.in_templates_dir);
     }
@@ -1553,14 +1576,14 @@ mod tests {
         let elsewhere = dir();
         let file = elsewhere.path().join("abs.typ");
         fs::write(&file, "#let conf(doc) = doc").unwrap();
-        let r = prepare_template(h.path(), h.path(), Some(file.to_str().unwrap())).unwrap();
+        let r = prepare_template(h.path(), h.path(), Some(file.to_str().unwrap()), &[]).unwrap();
         assert_eq!(r.path, file);
     }
 
     #[test]
     fn prepare_rejects_missing_custom_path() {
         let h = dir();
-        let err = prepare_template(h.path(), h.path(), Some("design/none.typ"))
+        let err = prepare_template(h.path(), h.path(), Some("design/none.typ"), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("not found"), "{err}");
@@ -1570,18 +1593,101 @@ mod tests {
     fn prepare_rejects_non_typ_custom_path() {
         let h = dir();
         fs::write(h.path().join("t.txt"), "x").unwrap();
-        let err = prepare_template(h.path(), h.path(), Some("./t.txt"))
+        let err = prepare_template(h.path(), h.path(), Some("./t.txt"), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains(".typ"), "{err}");
     }
 
     #[test]
+    fn test_prepare_template_extra_dirs_priority() {
+        let h = dir();
+        let first = dir();
+        let second = dir();
+        fs::write(first.path().join("report.typ"), "// first").unwrap();
+        fs::write(second.path().join("report.typ"), "// second").unwrap();
+        fs::write(second.path().join("only-second.typ"), "// only").unwrap();
+        let extra = [first.path().to_path_buf(), second.path().to_path_buf()];
+
+        let r = prepare_template(h.path(), h.path(), Some("report"), &extra).unwrap();
+        assert_eq!(r.path, first.path().join("report.typ"));
+        assert!(!r.in_templates_dir);
+
+        let r = prepare_template(h.path(), h.path(), Some("only-second.typ"), &extra).unwrap();
+        assert_eq!(r.path, second.path().join("only-second.typ"));
+
+        // A name absent from every extra dir still resolves to the built-in.
+        let r = prepare_template(h.path(), h.path(), Some("spec"), &extra).unwrap();
+        assert_eq!(r.path, h.path().join("spec.typ"));
+        assert!(r.in_templates_dir);
+    }
+
+    #[test]
+    fn test_prepare_template_extra_dirs_empty() {
+        let h = dir();
+        let with_empty = prepare_template(h.path(), h.path(), Some("report"), &[]).unwrap();
+        assert_eq!(with_empty.path, h.path().join("report.typ"));
+        assert!(with_empty.in_templates_dir);
+        let default = prepare_template(h.path(), h.path(), None, &[]).unwrap();
+        assert_eq!(default.path, h.path().join("default.typ"));
+    }
+
+    #[test]
+    fn test_prepare_template_extra_dirs_missing_dir_is_skipped() {
+        let h = dir();
+        let missing = h.path().join("does-not-exist");
+        let r = prepare_template(h.path(), h.path(), Some("report"), &[missing]).unwrap();
+        assert_eq!(r.path, h.path().join("report.typ"));
+    }
+
+    #[test]
+    fn test_prepare_template_extra_dirs_error_message() {
+        let h = dir();
+        let extra = dir();
+        let err = prepare_template(
+            h.path(),
+            h.path(),
+            Some("nope"),
+            &[extra.path().to_path_buf()],
+        )
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("nope"), "{message}");
+        assert!(
+            message.contains(&extra.path().display().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&h.path().display().to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_prepare_template_path_ignores_extra_dirs() {
+        let h = dir();
+        let extra = dir();
+        fs::write(extra.path().join("mine.typ"), "// extra").unwrap();
+        let project = dir();
+        fs::create_dir_all(project.path().join("design")).unwrap();
+        fs::write(project.path().join("design/mine.typ"), "// project").unwrap();
+        let r = prepare_template(
+            h.path(),
+            project.path(),
+            Some("design/mine.typ"),
+            &[extra.path().to_path_buf()],
+        )
+        .unwrap();
+        assert_eq!(r.path, project.path().join("design/mine.typ"));
+        assert!(!r.in_templates_dir);
+    }
+
+    #[test]
     fn dot_prefixed_names_are_paths_not_template_names() {
         // `..` must never be read as a template name joined onto templates/.
         let h = dir();
-        assert!(prepare_template(h.path(), h.path(), Some("..")).is_err());
-        assert!(prepare_template(h.path(), h.path(), Some(".hidden")).is_err());
+        assert!(prepare_template(h.path(), h.path(), Some(".."), &[]).is_err());
+        assert!(prepare_template(h.path(), h.path(), Some(".hidden"), &[]).is_err());
     }
 
     #[test]
@@ -2491,7 +2597,7 @@ mod tests {
         let h = dir();
         let created = ensure_templates(h.path()).unwrap();
         assert!(created.contains(&h.path().join("design.typ")));
-        let r = prepare_template(h.path(), h.path(), Some("design")).unwrap();
+        let r = prepare_template(h.path(), h.path(), Some("design"), &[]).unwrap();
         assert!(r.in_templates_dir);
         assert!(r.path.ends_with("design.typ"));
     }
