@@ -5,6 +5,18 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `bundled::FontStore::font` returns a single font by its index in the book.
+
+### Changed
+
+- The bundled compiler no longer reads every font installed on the system before
+  it starts. It lists them, and reads a font file when a document first uses it.
+  `bundled::FontStore::fonts` still returns every font, and reads them all.
+
 ## [0.4.0] - 2026-12-05
 
 ### Changed

@@ -12,8 +12,9 @@
 //! font an equation in a passthrough block cannot compile. No CJK font is
 //! embedded: a missing Japanese font stays a warning
 //! ([`crate::template::FontSelection`]) unless the caller supplies one through
-//! [`font_store_with_extra`]. All of them are read once per process into a
-//! [`FontStore`] that font detection and every compile share.
+//! [`font_store_with_extra`]. They are listed once per process into a
+//! [`FontStore`] that font detection and every compile share, and a font file is
+//! read when a document first uses it.
 //!
 //! Packages (`@preview/...`) are not available: there is no downloader in this
 //! build, so a passthrough block importing one fails to compile.
@@ -21,13 +22,15 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
-use typst::diag::{Severity, SourceDiagnostic, Warned};
-use typst::foundations::Bytes;
-use typst::text::{Font, FontBook};
-use typst::{World, WorldExt};
+use typst::diag::{FileResult, Severity, SourceDiagnostic, Warned};
+use typst::foundations::{Bytes, Datetime, Duration};
+use typst::syntax::{FileId, Source};
+use typst::text::{Font, FontBook, FontInfo};
+use typst::utils::LazyHash;
+use typst::{Library, World, WorldExt};
 use typst_as_lib::TypstEngine;
 use typst_kit::fonts::FontPath;
 use typst_layout::PagedDocument;
@@ -103,13 +106,54 @@ impl FontSources {
     }
 }
 
-/// Every font the compiler can use, read from disk once.
+/// A font file, read at most once however many of its faces are used.
+#[derive(Debug)]
+struct FontFile {
+    path: PathBuf,
+    data: OnceLock<Option<Bytes>>,
+}
+
+impl FontFile {
+    fn data(&self) -> Option<Bytes> {
+        self.data
+            .get_or_init(|| std::fs::read(&self.path).ok().map(Bytes::new))
+            .clone()
+    }
+}
+
+/// One face of the book.
+#[derive(Debug)]
+enum Face {
+    Loaded(Font),
+    OnDisk {
+        file: Arc<FontFile>,
+        index: u32,
+        font: OnceLock<Option<Font>>,
+    },
+}
+
+impl Face {
+    /// `None` when the file can no longer be read or parsed. The compiler then
+    /// goes on to another font, as the Typst CLI does.
+    fn font(&self) -> Option<Font> {
+        match self {
+            Self::Loaded(font) => Some(font.clone()),
+            Self::OnDisk { file, index, font } => {
+                font.get_or_init(|| Font::new(file.data()?, *index)).clone()
+            }
+        }
+    }
+}
+
+/// Every font the compiler can use, each file read from disk at most once, when
+/// one of its faces is first used.
 ///
-/// `typst-as-lib` keeps a font found by a search (`search_fonts_with`) as a
-/// bare path and re-reads the file every time the layout asks for a glyph
-/// (a 19 MB CJK collection was read ~1,000 times per export). Handing it
-/// already loaded [`Font`]s — their data is reference counted, so a clone is
-/// O(1) — means the files are read here, once.
+/// Neither of the ways `typst-as-lib` offers does that. A font found by its
+/// search (`search_fonts_with`) stays a bare path and is read again every time
+/// the layout asks for a glyph (a 19 MB CJK collection was read ~1,000 times per
+/// export), and fonts handed to it must all be loaded beforehand, which reads
+/// every font installed on the system. So the compiler gets its fonts from here
+/// ([`WorldWithFonts`]).
 ///
 /// Get the shared instance with [`font_store`].
 ///
@@ -123,56 +167,80 @@ impl FontSources {
 /// ```
 #[derive(Debug)]
 pub struct FontStore {
-    fonts: Vec<Font>,
-    book: FontBook,
+    faces: Vec<Arc<Face>>,
+    book: LazyHash<FontBook>,
+    all: OnceLock<Vec<Font>>,
 }
 
 impl FontStore {
     fn load(sources: &FontSources) -> Self {
-        let mut fonts = Vec::new();
+        let mut faces = Vec::new();
         if sources.embedded {
-            fonts.extend(typst_kit::fonts::embedded().map(|(font, _)| font));
+            faces.extend(
+                typst_kit::fonts::embedded().map(|(font, info)| (Face::Loaded(font), info)),
+            );
         }
-        let mut faces: Vec<FontPath> = Vec::new();
+        let mut found: Vec<(FontPath, FontInfo)> = Vec::new();
         if sources.system {
-            faces.extend(typst_kit::fonts::system().map(|(face, _)| face));
+            found.extend(typst_kit::fonts::system());
         }
         for dir in &sources.dirs {
-            faces.extend(typst_kit::fonts::scan(dir).map(|(face, _)| face));
+            found.extend(typst_kit::fonts::scan(dir));
         }
-        fonts.extend(load_faces(faces));
-
-        Self::from_fonts(fonts)
+        faces.extend(on_disk(found));
+        Self::from_faces(faces.into_iter().map(|(face, info)| (Arc::new(face), info)))
     }
 
-    fn from_fonts(fonts: Vec<Font>) -> Self {
+    fn from_faces(entries: impl IntoIterator<Item = (Arc<Face>, FontInfo)>) -> Self {
         let mut book = FontBook::new();
-        for font in &fonts {
-            book.push(font.info().clone());
+        let mut faces = Vec::new();
+        for (face, info) in entries {
+            book.push(info);
+            faces.push(face);
         }
-        Self { fonts, book }
+        Self {
+            faces,
+            book: LazyHash::new(book),
+            all: OnceLock::new(),
+        }
     }
 
-    /// `base` followed by every face of the `extra` font files. Font data is
-    /// reference counted, so the base fonts are not copied.
-    fn extended(base: &[Font], extra: &[FontData]) -> Result<Self> {
-        let mut fonts = base.to_vec();
+    /// The faces of `self` followed by every face of the `extra` font files. The
+    /// faces are shared, so a file read through one store is read for both.
+    fn extended(&self, extra: &[FontData]) -> Result<Self> {
+        let mut faces: Vec<_> = self
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, face)| Some((face.clone(), self.book.info(index)?.clone())))
+            .collect();
         for data in extra {
-            let before = fonts.len();
-            fonts.extend(Font::iter(Bytes::new(data.bytes.clone())));
-            if fonts.len() == before {
+            let before = faces.len();
+            faces.extend(Font::iter(Bytes::new(data.bytes.clone())).map(|font| {
+                let info = font.info().clone();
+                (Arc::new(Face::Loaded(font)), info)
+            }));
+            if faces.len() == before {
                 bail!("The font file {} is not a valid font", data.name);
             }
         }
-        Ok(Self::from_fonts(fonts))
+        Ok(Self::from_faces(faces))
     }
 
-    /// The loaded fonts, in the order of [`FontStore::book`].
+    /// The font at `index` of [`FontStore::book`], read from disk on first use.
+    pub fn font(&self, index: usize) -> Option<Font> {
+        self.faces.get(index)?.font()
+    }
+
+    /// Every font, in the order of [`FontStore::book`]. The first call reads
+    /// every font file; use [`FontStore::font`] for a single one. A font whose
+    /// file has become unreadable since the book was made is left out.
     pub fn fonts(&self) -> &[Font] {
-        &self.fonts
+        self.all
+            .get_or_init(|| self.faces.iter().filter_map(|face| face.font()).collect())
     }
 
-    /// The font book describing [`fonts`](Self::fonts), index for index.
+    /// The font book describing the fonts, by the index [`FontStore::font`] takes.
     pub fn book(&self) -> &FontBook {
         &self.book
     }
@@ -198,25 +266,59 @@ impl FontStore {
     }
 }
 
-/// Reads each font file once (a collection holds many faces) and cuts the
-/// faces out of the shared bytes. A face that does not parse is skipped: the
-/// font database listed it from the file's directory entry, and a file that
-/// cannot be read or parsed now cannot be used by the compiler either way.
-fn load_faces(faces: Vec<FontPath>) -> Vec<Font> {
-    let mut files: HashMap<PathBuf, Option<Bytes>> = HashMap::new();
-    let mut fonts = Vec::with_capacity(faces.len());
-    for face in faces {
-        let data = files
-            .entry(face.path.clone())
-            .or_insert_with(|| std::fs::read(&face.path).ok().map(Bytes::new));
-        if let Some(font) = data
-            .as_ref()
-            .and_then(|data| Font::new(data.clone(), face.index))
-        {
-            fonts.push(font);
-        }
+/// The faces a scan found, those of one file (a collection) sharing its data.
+fn on_disk(found: Vec<(FontPath, FontInfo)>) -> impl Iterator<Item = (Face, FontInfo)> {
+    let mut files: HashMap<PathBuf, Arc<FontFile>> = HashMap::new();
+    found.into_iter().map(move |(at, info)| {
+        let file = files.entry(at.path.clone()).or_insert_with(|| {
+            Arc::new(FontFile {
+                path: at.path,
+                data: OnceLock::new(),
+            })
+        });
+        let face = Face::OnDisk {
+            file: file.clone(),
+            index: at.index,
+            font: OnceLock::new(),
+        };
+        (face, info)
+    })
+}
+
+/// The world of the engine, with the fonts of a [`FontStore`].
+struct WorldWithFonts<'a> {
+    world: &'a dyn World,
+    store: &'a FontStore,
+}
+
+impl World for WorldWithFonts<'_> {
+    fn library(&self) -> &LazyHash<Library> {
+        self.world.library()
     }
-    fonts
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        &self.store.book
+    }
+
+    fn main(&self) -> FileId {
+        self.world.main()
+    }
+
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        self.world.source(id)
+    }
+
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        self.world.file(id)
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.store.font(index)
+    }
+
+    fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
+        self.world.today(offset)
+    }
 }
 
 #[cfg(test)]
@@ -263,7 +365,7 @@ pub fn font_store() -> &'static FontStore {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn font_store_with_extra(extra: &[FontData]) -> Result<FontStore> {
-    FontStore::extended(font_store().fonts(), extra)
+    font_store().extended(extra)
 }
 
 /// Every font family the compiler can see (system fonts, `TYPST_FONT_PATHS`
@@ -336,11 +438,11 @@ pub fn compile_pdf_with_fonts(
 ) -> Result<Vec<u8>> {
     let engine = TypstEngine::builder()
         .main_file((main_path, source))
-        .fonts(store.fonts().iter().cloned())
         .with_file_system_resolver(root)
         .build();
     let compiled = engine
         .with_world(|world| -> std::result::Result<Vec<u8>, String> {
+            let world = &WorldWithFonts { world, store };
             let Warned { output, .. } = typst::compile::<PagedDocument>(world);
             let document = output.map_err(|errors| format_diagnostics(world, &errors))?;
             typst_pdf::pdf(&document, &pdf_options())
@@ -591,7 +693,12 @@ mod tests {
     }
 
     fn only_extra(extra: &[FontData]) -> Result<FontStore> {
-        FontStore::extended(&[], extra)
+        let empty = FontStore::load(&FontSources {
+            system: false,
+            dirs: Vec::new(),
+            embedded: false,
+        });
+        empty.extended(extra)
     }
 
     #[test]
@@ -670,5 +777,74 @@ mod tests {
     fn version_is_the_embedded_compiler_release() {
         let v = version();
         assert!(v >= Version::new(0, 12, 0), "{v}");
+    }
+
+    /// A store with the first embedded font as a file on disk, twice.
+    fn store_on_disk(dir: &Path) -> (FontStore, String) {
+        let (data, family) = embedded_font_data();
+        std::fs::write(dir.join("a.otf"), &data.bytes).unwrap();
+        std::fs::write(dir.join("b.otf"), &data.bytes).unwrap();
+        let store = FontStore::load(&FontSources {
+            system: false,
+            dirs: vec![dir.to_path_buf()],
+            embedded: false,
+        });
+        (store, family)
+    }
+
+    fn files_read(store: &FontStore) -> usize {
+        let read = |face: &&Arc<Face>| match &***face {
+            Face::Loaded(_) => false,
+            Face::OnDisk { file, .. } => file.data.get().is_some(),
+        };
+        store.faces.iter().filter(read).count()
+    }
+
+    #[test]
+    fn listing_the_families_reads_no_font_file_into_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, family) = store_on_disk(dir.path());
+        assert_eq!(store.families(), vec![family]);
+        assert_eq!(store.faces.len(), 2);
+        assert_eq!(files_read(&store), 0);
+    }
+
+    #[test]
+    fn a_compile_reads_only_the_font_it_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, family) = store_on_disk(dir.path());
+        let root = tempfile::tempdir().unwrap();
+        let source = format!("#set text(font: \"{family}\")\nHello");
+        let pdf = compile_pdf_with_fonts(&source, MAIN, root.path(), &store).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert_eq!(files_read(&store), 1);
+    }
+
+    #[test]
+    fn the_faces_of_a_collection_share_one_read() {
+        let info = embedded_font_data().0;
+        let info = Font::new(Bytes::new(info.bytes), 0).unwrap().info().clone();
+        let face = |index| FontPath {
+            path: PathBuf::from("/fonts/all.ttc"),
+            index,
+        };
+        let faces: Vec<_> = on_disk(vec![(face(0), info.clone()), (face(1), info)]).collect();
+        let file = |n: usize| match &faces[n].0 {
+            Face::OnDisk { file, .. } => file.clone(),
+            Face::Loaded(_) => panic!("on disk"),
+        };
+        assert!(Arc::ptr_eq(&file(0), &file(1)));
+    }
+
+    #[test]
+    fn a_font_file_removed_after_the_scan_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = store_on_disk(dir.path());
+        std::fs::remove_file(dir.path().join("a.otf")).unwrap();
+        std::fs::remove_file(dir.path().join("b.otf")).unwrap();
+        assert!(store.font(0).is_none());
+        assert!(store.fonts().is_empty());
+        let root = tempfile::tempdir().unwrap();
+        assert!(compile_pdf_with_fonts("Hello", MAIN, root.path(), &store).is_ok());
     }
 }
