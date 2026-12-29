@@ -153,7 +153,7 @@ impl Face {
 /// the layout asks for a glyph (a 19 MB CJK collection was read ~1,000 times per
 /// export), and fonts handed to it must all be loaded beforehand, which reads
 /// every font installed on the system. So the compiler gets its fonts from here
-/// ([`WorldWithFonts`]).
+/// (`WorldWithFonts`).
 ///
 /// Get the shared instance with [`font_store`].
 ///
