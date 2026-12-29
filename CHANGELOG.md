@@ -5,6 +5,30 @@ All notable changes to this crate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `bundled::FontStore::font` returns a single font by its index in the book.
+
+### Changed
+
+- The bundled compiler no longer reads every font installed on the system before
+  it starts. It lists them, and reads a font file when a document first uses it.
+  `bundled::FontStore::fonts` still returns every font, and reads them all.
+
+## [0.4.0] - 2026-12-05
+
+### Changed
+
+- **Breaking:** `template::prepare_template` takes a fourth argument,
+  `extra_dirs: &[PathBuf]`. A bare template name is looked up in `extra_dirs`
+  in order, ahead of the built-in template directory; the first match wins and
+  reports `in_templates_dir == false`. Path-style specs ignore `extra_dirs`,
+  and passing `&[]` keeps the previous behaviour. The "template not found"
+  error now lists every searched directory. Missing entries in `extra_dirs`
+  are skipped.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

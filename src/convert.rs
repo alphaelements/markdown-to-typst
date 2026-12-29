@@ -249,7 +249,7 @@ pub fn markdown_to_typst(markdown: &str, options: &mut ConvertOptions<'_>) -> Co
 /// ```
 pub fn split_yaml_frontmatter(markdown: &str) -> (&str, &str) {
     let mut lines = markdown.split_inclusive('\n');
-    if !lines.next().is_some_and(|l| l.trim_end() == "---") {
+    if lines.next().is_none_or(|l| l.trim_end() != "---") {
         return ("", markdown);
     }
     let mut end = markdown.find('\n').map_or(markdown.len(), |i| i + 1);

@@ -474,7 +474,12 @@ impl<'a> Pipeline<'a> {
         let config = &mut self.config;
         let mut warnings = Vec::new();
 
-        let template = prepare_template(config.template_dir, config.project_root, config.template)?;
+        let template = prepare_template(
+            config.template_dir,
+            config.project_root,
+            config.template,
+            &[],
+        )?;
         let import_path = typst_import_path(config.project_root, &template.path)?;
 
         let fonts = detect_fonts_with_extra(tools.typst, &config.extra_fonts)?
